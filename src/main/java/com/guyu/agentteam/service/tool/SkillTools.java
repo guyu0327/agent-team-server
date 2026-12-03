@@ -1,6 +1,7 @@
 package com.guyu.agentteam.service.tool;
 
 import com.guyu.agentteam.common.Json;
+import com.guyu.agentteam.dto.SkillDetailDto;
 import com.guyu.agentteam.dto.SkillSummaryDto;
 import com.guyu.agentteam.dto.SkillUpsertRequest;
 import com.guyu.agentteam.entity.Agent;
@@ -25,8 +26,9 @@ import java.util.Map;
 import java.util.regex.Pattern;
 
 /**
- * 技能安装工具：install_skill（受控审批 + 默认自动启用到发起智能体）+ list_skills（已装技能列表，只读）。
- * 技能目录在文件沙箱外，智能体不能裸写 SKILL.md——安装必须走本工具，复用 SkillService 的
+ * 技能工具：install_skill（受控审批 + 默认自动启用到发起智能体）+ update_skill（改名称/描述/正文/辅助文件，
+ * 受控审批）+ delete_skill（整目录删除，受控审批、不可恢复）+ list_skills（已装技能列表，只读）。
+ * 技能目录在文件沙箱外，智能体不能裸写 SKILL.md——增删改都走本工具，复用 SkillService 的
  * ID 规则/非空/重名/frontmatter 校验；启用直接追加 agent.skillIds，下一轮构建 ReActAgent 时生效。
  */
 @Service
@@ -69,11 +71,9 @@ public class SkillTools {
             this.sink = sink;
         }
 
-        @Tool(name = "list_skills", description = "List all installed skills (including ones not yet enabled "
-                + "for you). Each line shows the skill id, display name, description, how many agents have "
-                + "enabled it, and whether you are among them (含你/不含你). Use this to check what is "
-                + "available before installing a new skill, or to look up the skill_id needed for "
-                + "enablement questions.")
+        @Tool(name = "list_skills", description = "List all installed skills: id, name, description, enable "
+                + "count and whether you are among them (含你/不含你). Use it to find skill ids for "
+                + "install/update/delete.")
         public String listSkills() {
             try {
                 List<SkillSummaryDto> list = skills.list();
@@ -88,6 +88,11 @@ public class SkillTools {
                     sb.append("\n- ").append(s.skillId())
                             .append(" · ").append(s.name())
                             .append(" — ").append(s.description());
+                    if (s.shadowed()) {
+                        sb.append("（同名技能已被更高优先级目录遮蔽，当前不生效）");
+                    } else {
+                        sb.append("（来源：").append(s.sourceLabel()).append("）");
+                    }
                     if (s.global()) {
                         sb.append("（全局：所有智能体可用）");
                     } else if (s.agentCount() == 0) {
@@ -107,14 +112,145 @@ public class SkillTools {
             }
         }
 
-        @Tool(name = "install_skill", concurrencySafe = false, description = "Install a skill (a Markdown capability document) into the "
-                + "team's skill library, and enable it for yourself by default so you can load it in the NEXT "
-                + "conversation round. The user sees a confirmation card and must approve the install; if the "
-                + "user declines, do NOT retry the same install. skill_id must be unique (lowercase letters, "
-                + "digits, hyphen, underscore); name must be unique among installed skills; description must "
-                + "be non-empty because other agents rely on it to decide whether to load the skill. "
-                + "Inform the user of the result; after enabling, the skill takes effect from the next round, "
-                + "not the current one.")
+        @Tool(name = "update_skill", concurrencySafe = false, description = "Update an existing skill by id: "
+                + "name, description and/or Markdown body; only provided fields change, effective next round. "
+                + "For new skills use install_skill. User must approve via card.")
+        public String updateSkill(
+                @ToolParam(name = "skill_id", required = true,
+                        description = "Id of the skill to update, from list_skills")
+                String skillId,
+                @ToolParam(name = "name", required = false,
+                        description = "New display name; omit to keep current (must not duplicate another "
+                                + "skill's name)")
+                String name,
+                @ToolParam(name = "description", required = false,
+                        description = "New one-line description; omit to keep current")
+                String description,
+                @ToolParam(name = "content", required = false,
+                        description = "New full Markdown body replacing the old one entirely; omit to keep "
+                                + "current")
+                String content,
+                @ToolParam(name = "files", required = false,
+                        description = "Optional auxiliary files to write/overwrite, as a JSON object mapping "
+                                + "relative paths to text content. Existing files with the same paths are "
+                                + "replaced; other files untouched. SKILL.md and scope.json are reserved.")
+                String filesJson,
+                @ToolParam(name = "reason", required = false,
+                        description = "Reason for the approval card")
+                String reason) {
+            String id = skillId == null ? "" : skillId.trim();
+            SkillDetailDto cur;
+            try {
+                cur = skills.get(id);
+            } catch (Exception e) {
+                return "修改失败：技能「" + id + "」不存在或读取失败（" + messageOf(e) + "）。"
+                        + "可先用 list_skills 确认 skill_id。";
+            }
+            String nm = name == null ? "" : name.trim();
+            String desc = description == null ? "" : description.replace("\n", " ").trim();
+            String body = content; // null = 保持原正文
+            boolean nameChanged = !nm.isEmpty() && !nm.equals(cur.name());
+            boolean descChanged = !desc.isEmpty() && !desc.equals(cur.description());
+            boolean bodyChanged = body != null && !body.equals(cur.content());
+            if (!nameChanged && !descChanged && !bodyChanged && (filesJson == null || filesJson.isBlank())) {
+                return "没有需要修改的内容：name/description/content 与现状一致，files 也未提供。";
+            }
+            Map<String, String> files = null;
+            String filesErr = null;
+            if (filesJson != null && !filesJson.isBlank()) {
+                try {
+                    files = Json.mapper().readValue(filesJson, new TypeReference<LinkedHashMap<String, String>>() { });
+                    if (files != null && files.isEmpty()) {
+                        files = null;
+                    }
+                    if (files != null) {
+                        for (String key : files.keySet()) {
+                            skills.validateResourcePath(key);
+                        }
+                    }
+                } catch (Exception e) {
+                    files = null;
+                    filesErr = messageOf(e);
+                }
+            }
+            if (filesErr != null) {
+                return "修改失败：files 参数无效（需为 {\"相对路径\": \"文本内容\"} 形式的 JSON 对象）：" + filesErr;
+            }
+            StringBuilder detail = new StringBuilder("修改技能「").append(cur.name()).append("」（ID: ").append(id).append("）");
+            if (nameChanged) {
+                detail.append("\n名称：").append(cur.name()).append(" → ").append(nm);
+            }
+            if (descChanged) {
+                detail.append("\n描述：").append(cur.description()).append(" → ").append(desc);
+            }
+            if (bodyChanged) {
+                detail.append("\n正文将整体替换为：\n").append(truncateBody(body));
+            }
+            if (files != null) {
+                detail.append("\n辅助文件写入/覆盖：").append(prettyResourceList(files.keySet()));
+            }
+            if (sink != null && !sink.request(OperationGrant.OP_SKILL_UPDATE,
+                    support.canonicalDir().resolve(id).resolve("SKILL.md").toString(), detail.toString(), reason)) {
+                return "用户未批准本次修改，技能未被更改。请尊重用户的决定，不要原样重复提交；"
+                        + "调整方案后确有必要时可再次发起审批。";
+            }
+            try {
+                skills.update(id, new SkillUpsertRequest(id,
+                        nameChanged ? nm : cur.name(),
+                        descChanged ? desc : cur.description(),
+                        bodyChanged ? body : cur.content()));
+            } catch (Exception e) {
+                return "修改失败：" + messageOf(e);
+            }
+            String filesNote = "";
+            if (files != null) {
+                try {
+                    skills.writeResources(id, files);
+                } catch (Exception e) {
+                    filesNote = "技能已修改，但辅助文件写入失败：" + messageOf(e) + "。";
+                }
+            }
+            return "已修改技能「" + (nameChanged ? nm : cur.name()) + "」（ID: " + id + "）"
+                    + (filesNote.isEmpty() ? "，从下一轮对话起按新内容加载。" : "。" + filesNote)
+                    + "请转告用户：技能可在「技能」页查看。";
+        }
+
+        @Tool(name = "delete_skill", concurrencySafe = false, description = "Permanently delete an installed "
+                + "skill by id (directory, auxiliary files and enable records). Irreversible; for content "
+                + "fixes prefer update_skill. User must approve via card.")
+        public String deleteSkill(
+                @ToolParam(name = "skill_id", required = true,
+                        description = "Id of the skill to delete, from list_skills")
+                String skillId,
+                @ToolParam(name = "reason", required = false,
+                        description = "Reason for the approval card")
+                String reason) {
+            String id = skillId == null ? "" : skillId.trim();
+            SkillDetailDto cur;
+            try {
+                cur = skills.get(id);
+            } catch (Exception e) {
+                return "删除失败：技能「" + id + "」不存在或读取失败（" + messageOf(e) + "）。"
+                        + "可先用 list_skills 确认 skill_id。";
+            }
+            String detail = "删除技能「" + cur.name() + "」（ID: " + id + "）\n描述：" + cur.description()
+                    + "\n该操作不可恢复，技能目录（含辅助文件）与各智能体的启用记录将被一并清除。";
+            if (sink != null && !sink.request(OperationGrant.OP_SKILL_DELETE,
+                    support.canonicalDir().resolve(id).resolve("SKILL.md").toString(), detail, reason)) {
+                return "用户未批准本次删除，技能未被删除。请尊重用户的决定，不要重复提交同样的删除。";
+            }
+            try {
+                skills.delete(id);
+            } catch (Exception e) {
+                return "删除失败：" + messageOf(e);
+            }
+            return "已删除技能「" + cur.name() + "」（ID: " + id + "）。请转告用户：删除即时生效。";
+        }
+
+        @Tool(name = "install_skill", concurrencySafe = false, description = "Install a new skill (Markdown "
+                + "capability doc) into the skill library, enabled for yourself by default; effective from "
+                + "the next round. skill_id and name must be unique; description is required — agents use "
+                + "it to decide loading. User must approve via card.")
         public String installSkill(
                 @ToolParam(name = "skill_id", required = true,
                         description = "Skill directory id: lowercase letters/digits/hyphen/underscore, "
@@ -140,11 +276,12 @@ public class SkillTools {
                                 + "default false = only agents it is enabled for")
                 Boolean global,
                 @ToolParam(name = "files", required = false,
-                        description = "Optional auxiliary files as a JSON object mapping relative paths to text "
-                                + "content, e.g. {\"scripts/run.py\": \"print('hi')\", \"references/api.md\": \"...\"}. "
-                                + "Use scripts/, references/, assets/ style folders; parent folders are created "
-                                + "automatically. Keep files small and few; SKILL.md and scope.json are reserved.")
-                String filesJson) {
+                        description = "Optional auxiliary files as JSON {\"relative/path\": \"content\"}; parent "
+                                + "folders auto-created; SKILL.md and scope.json are reserved. Keep files small and few")
+                String filesJson,
+                @ToolParam(name = "reason", required = false,
+                        description = "Reason for the approval card")
+                String reason) {
             String id = skillId == null ? "" : skillId.trim();
             String nm = name == null ? "" : name.trim();
             String desc = description == null ? "" : description.replace("\n", " ").trim();
@@ -181,7 +318,7 @@ public class SkillTools {
                 for (SkillSummaryDto s : skills.list()) {
                     if (s.skillId().equals(id)) {
                         return "安装失败：技能 ID「" + id + "」已存在（名称：" + s.name()
-                                + "）。如需更新内容请让用户在「技能」页编辑，或换一个 ID。";
+                                + "）。如需更新其内容请改用 update_skill 工具，或换一个新 ID 安装。";
                     }
                     if (s.name().equals(nm)) {
                         return "安装失败：技能名称「" + nm + "」已被 ID「" + s.skillId() + "」使用，请换一个名称。";
@@ -190,13 +327,13 @@ public class SkillTools {
             } catch (Exception ignored) {
                 // 预检读列表失败不阻断，交给 create 的正式校验兜底
             }
-            Path target = support.skillsDir().resolve(id).resolve("SKILL.md");
+            Path target = support.canonicalDir().resolve(id).resolve("SKILL.md");
             String detail = "安装技能「" + nm + "」"
                     + (globalIt ? "（全局：所有智能体可用）" : enableIt ? "并启用到智能体「" + self.getName() + "」" : "（不启用）")
                     + "\nID：" + id + "\n描述：" + desc
                     + (files != null ? "\n辅助文件：" + prettyResourceList(files.keySet()) : "")
                     + "\n正文：\n" + truncateBody(body);
-            if (sink != null && !sink.request(OperationGrant.OP_WRITE, target.toString(), detail)) {
+            if (sink != null && !sink.request(OperationGrant.OP_SKILL_INSTALL, target.toString(), detail, reason)) {
                 return "用户未批准本次安装，技能未安装。请尊重用户的决定，不要重复提交同样的安装。";
             }
             try {

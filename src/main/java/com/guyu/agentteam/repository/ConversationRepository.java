@@ -20,4 +20,10 @@ public interface ConversationRepository extends JpaRepository<Conversation, Stri
 
     List<Conversation> findByUserIdAndCategoryAndArchivedAtIsNullOrderByLastMessageAtDesc(
             String userId, String category);
+
+    /** 同源分支列表：分叉标号取未占用最小序号用（删除过的号要能复用，不能按计数递增） */
+    List<Conversation> findByForkedFrom(String forkedFrom);
+
+    /** 早期分叉无层级标号：启动补齐用 */
+    List<Conversation> findByForkedFromIsNotNullAndForkLabelIsNullOrderByCreatedAtAsc();
 }

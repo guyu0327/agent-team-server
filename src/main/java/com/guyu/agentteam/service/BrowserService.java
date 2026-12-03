@@ -528,9 +528,9 @@ public class BrowserService {
         return settings.load().persistLogin();
     }
 
-    /** 登录态存盘文件（persistLogin 开启时随会话关闭写入，新会话创建时恢复） */
+    /** 登录态存盘文件（persistLogin 开启时随会话关闭写入，新会话创建时恢复；独立目录不与截图混放） */
     private Path stateFile() {
-        return Paths.get(fileTools.primaryRoot(), "browser", "storage-state.json");
+        return Paths.get(fileTools.primaryRoot(), "browser-state", "storage-state.json");
     }
 
     /** persistLogin 开启时把会话 cookie/storage 存盘：网站视角从「每次全新访客」变成「回头客」 */

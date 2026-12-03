@@ -35,7 +35,7 @@ AI 智能体团队系统的后端。基于 [AgentScope Java] 的 ReAct 循环实
 - 协作状态跨会话扇出：`create_team` 建群后的 `coordination_start` 与协作结束时的群 `coordination_end` 按项目群登记回合快照并实时扇出给群观察者——项目群的「正在协调团队」横幅实时可见，协作中切换/重进群聊也能恢复；`coordination_start` 携带 `mode`：`task`=单聊执行任务（编排者自己动手干活）、`team`=团队协作（已建群或在群里协调）——发起单聊的横幅在 `create_team` 建群那一刻从「正在执行任务」切「正在协调团队」，任务协作群直接以 `team` 开轮，重连重放按当前模式恢复
 - 编排者系统提示明确：受控操作被拒绝（如终端命令未获授权）时必须在群里说明情况与调整方案，不许默默跳过
 - 编排者提前感知成员能力：`list_team` 返回成员职责与能力（是否具备图像生成），系统提示也注入成员能力清单，绘图任务只会委派给具备图像生成的成员
-- 回复进行中可随时终止：`POST /api/conversations/{id}/stop`（覆盖普通回复、编排协作与自由讨论，直接掐断在途模型请求并按拒绝唤醒待审批请求，已产生的输出保留）
+- 回复进行中可随时终止：`POST /api/conversations/{id}/stop`（覆盖普通回复、编排协作与自由讨论，直接掐断在途模型请求并按拒绝唤醒待审批请求，已产生的输出保留——正文段照常收口落库，思考/联网/浏览/工具活动等段间残留由 `ConversationStreamSupport.persistResidue` 补落成消息，不随缓冲丢弃）
 - 限制：ReAct 迭代不设上限；整体与单成员时长可在设置页配置（默认 60 / 5 分钟，持久化于 `app_settings` 的 `coordination.limits`），到时自动终止
 
 ### 文件工具（沙箱）
@@ -54,6 +54,7 @@ AI 智能体团队系统的后端。基于 [AgentScope Java] 的 ReAct 循环实
 - 决定接口：`POST /api/conversations/{id}/op-grant`（`requestId` + `decision: once|conversation|deny|whitelist`）
 - 会话工具授权可查可撤可开：`GET /api/conversations/{id}/op-grants` 列出本会话已授权的受控操作（opType + 授权时间），`DELETE /api/conversations/{id}/op-grants/{opType}` 撤销，`PUT /api/conversations/{id}/op-grants/{opType}` 主动开启（等同审批卡「本会话允许」，落库后同类操作不再弹卡，开启记运行日志）——审批判定每次调用实时查库，开/撤即时生效；前端「会话授权」弹层分「文件」与「工具」两区展示，工具区 5 类操作一行一个开关
 - 域名白名单：`app_settings` 的 `browser.automation` 随无头开关一并持久化（`PUT /api/settings/browser` 的 `whitelist` 数组）；命中（条目本身或其子域名）的 `browser_open` 在会话授权检查之后直接放行，不弹卡片也不受任务后台放行策略限制，并记「域名白名单放行」运行日志
+- 智能审批（`conversations.review_enabled`，V33 迁移；「工具授权」弹层顶部开关）：开启后，会话授权与域名白名单都未命中的申请先交「审批官」裁决——独立于智能体之外的纯审批模型（不进通讯录、无记忆无工具，`SmartReviewService` 用当前会话的对话模型临时建无工具 ReActAgent + 结构化输出裁决，60 秒超时，失败/拿不准返回 null 落回人审卡片）：合理放行（不落库，每次申请都过审）、可疑拒绝（计「被拒」）、拿不准转用户；单聊/群聊编排者/被委派成员三条审批链路全覆盖；定时任务后台轮同样归审批官把关，删文件/删技能/动任务/动 MCP 等不可逆红线在后台轮仍一律拒绝不交模型；审核过程经 `tool_activity` 通道实时提示（`tool=smart_review`），结论（放行/拒绝/转用户 + 理由 + 耗时）随下一条发言消息持久化到 `messages.tool_activity`；放行/拒绝/转用户逐条记运行日志（`type=smart_review`）
 
 ### 会话归档（历史会话）
 - `conversations.archived_at` 非空即视为已归档（历史会话），活跃列表与单聊复用查询一律排除，避免「恢复后又被旧会话顶掉」
@@ -110,7 +111,7 @@ AI 智能体团队系统的后端。基于 [AgentScope Java] 的 ReAct 循环实
 - 联网记录：每次搜索/抓取经 SSE `web_activity` 事件实时推送前端提示条，并随发言段落持久化到 `messages.web_activity`（V15 迁移，JSON），聊天页气泡下方「联网记录」折叠条可回看（关键词/站点/网址/标题与失败原因）
 
 ### 工具调用上报（tool_activity）
-- 除自带丰富展示的联网/浏览器工具外，其余工具（文件读写、终端命令、图片生成、技能、定时任务等）的调用由框架事件流统一上报：`ToolCallStartEvent` / `ToolResultEndEvent` 驱动，SSE `tool_activity` 事件实时推送「正在读取文件/正在执行命令…」提示条（payload 含工具名、阶段、智能体与会话）；end 结果随发言段落持久化到 `messages.tool_activity`（V19 迁移，JSON），气泡下方「工具调用」折叠条展开可看每次调用的工具与成败
+- 除自带丰富展示的联网/浏览器工具外，其余工具（文件读写、终端命令、图片生成、技能、定时任务等）的调用由框架事件流统一上报：`ToolCallStartEvent` / `ToolResultEndEvent` 驱动，SSE `tool_activity` 事件实时推送「正在读取文件/正在执行命令…」提示条（payload 含工具名、阶段、智能体与会话）；end 结果随发言段落持久化到 `messages.tool_activity`（V19 迁移，JSON），气泡下方「工具调用」折叠条展开可看每次调用的工具与成败；智能审批的审批官过程（`tool=smart_review`）同走本通道：start 实时提示「正在智能审批」，end 结论条目（含理由与耗时）随消息持久化
 - 目标详情：工具入参经 `ToolCallDeltaEvent` / `ToolCallEndEvent`（参数 JSON 流式增量）按 callId 拼接解析，end 上报带出 `target`（文件/目录绝对路径、命令或名称摘要）与 `openPath`（可打开路径，相对路径按主工作区解析）；前端折叠条据此展示详情，文件与目录点击经系统默认方式打开
 - 覆盖三个执行链路：单聊/群聊直答（`ChatStreamService`）、编排者轮、协作被 `delegate` 成员轮（`OrchestrationService`）；工具名经 i18n 映射为中文标签（读取文件/写入文件/执行命令等），未知工具回退原始名
 
@@ -302,7 +303,8 @@ src/main/java/com/guyu/agentteam/
 ├── service/
 │   ├── ChatStreamService        回复规则与流式回复
 │   ├── ConversationStreamSupport  SSE 发送 / 持久化 / 分段流式（普通与编排共用）
-│   ├── OpApprovalService        受控操作审批（卡片请求、阻塞等待、批量放行与取消）
+│   ├── OpApprovalService        受控操作审批（卡片请求、阻塞等待、批量放行与取消、智能审批官裁决链）
+│   ├── SmartReviewService       智能审批审批官（独立审批模型、结构化裁决、60 秒超时转用户）
 │   ├── AppLogService            运行日志异步落库与过期清理
 │   ├── CoordinationLimitsService 协作/讨论时长限制（app_settings 持久化）
 │   ├── ScheduledTaskService      定时任务（CRUD/调度/恢复补发/触发，TaskScheduler + 句柄表）

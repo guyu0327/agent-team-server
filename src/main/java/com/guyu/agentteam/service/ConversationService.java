@@ -9,6 +9,7 @@ import com.guyu.agentteam.dto.MessageDto;
 import com.guyu.agentteam.dto.MessagePageDto;
 import com.guyu.agentteam.entity.Agent;
 import com.guyu.agentteam.entity.Conversation;
+import com.guyu.agentteam.entity.ConversationFileGrant;
 import com.guyu.agentteam.entity.ConversationMember;
 import com.guyu.agentteam.entity.ConversationMemberId;
 import com.guyu.agentteam.entity.Message;
@@ -18,17 +19,27 @@ import com.guyu.agentteam.repository.ConversationMemberRepository;
 import com.guyu.agentteam.repository.ConversationRepository;
 import com.guyu.agentteam.repository.MessageRepository;
 import com.guyu.agentteam.repository.OperationGrantRepository;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 @Service
 public class ConversationService {
+
+    private static final Logger log = LoggerFactory.getLogger(ConversationService.class);
+
 
     public static final String CATEGORY_CHAT = "chat";
     public static final String CATEGORY_TASK = "task";
@@ -53,6 +64,93 @@ public class ConversationService {
         this.fileGrants = fileGrants;
         this.operationGrants = operationGrants;
         this.scheduledTasks = scheduledTasks;
+    }
+
+    /** 分叉名称的基名：剥掉尾部旧「（分叉…）」后缀；整名就是旧后缀的（早期空名分叉）视为无基名 */
+    private static String forkBaseName(String name) {
+        String base = name == null ? "" : name.strip();
+        base = base.replaceFirst("（分叉[^）]*）$", "");
+        if (base.matches("（分叉[^）]*）")) {
+            base = "";
+        }
+        return base;
+    }
+
+    /**
+     * 下一个可用分叉序号：只统计仍活跃的同源分支标号的 sibling 位（末段），取未占用的最小正整数。
+     * 已归档进历史、已物理删除的分支都不占号——「删除会话」实为归档，用户视角里分叉1已不在，
+     * 新分叉应重新领 1 号；恢复旧分叉可能同名并列，属可接受边缘情况。
+     */
+    private int nextForkSeq(String sourceId) {
+        Set<Integer> used = new HashSet<>();
+        for (Conversation sib : conversations.findByForkedFrom(sourceId)) {
+            if (sib.getArchivedAt() != null) {
+                continue;
+            }
+            String lb = sib.getForkLabel();
+            if (lb == null || lb.isBlank()) {
+                continue;
+            }
+            try {
+                used.add(Integer.parseInt(lb.substring(lb.lastIndexOf('-') + 1)));
+            } catch (NumberFormatException ignore) {
+                // 非常规标号不参与占号
+            }
+        }
+        int n = 1;
+        while (used.contains(n)) {
+            n++;
+        }
+        return n;
+    }
+
+    /**
+     * 早期版本的分叉没有层级标号（fork_label 为空）：启动时逐层补齐——
+     * 父级已有标号或父级是根会话的先按创建顺序发号（根分支 1、2…，分叉的分叉 1-1…），
+     * 父级也是待补分叉的留到下一轮，嵌套链多轮收敛；名称同步剥旧后缀补新标号。
+     */
+    @org.springframework.context.event.EventListener(org.springframework.context.event.ContextRefreshedEvent.class)
+    public void backfillForkLabels() {
+        List<Conversation> pending =
+                conversations.findByForkedFromIsNotNullAndForkLabelIsNullOrderByCreatedAtAsc();
+        if (pending.isEmpty()) {
+            return;
+        }
+        Map<String, List<Conversation>> bySource = new LinkedHashMap<>();
+        for (Conversation f : pending) {
+            bySource.computeIfAbsent(f.getForkedFrom(), k -> new ArrayList<>()).add(f);
+        }
+        boolean changed = true;
+        while (changed && !bySource.isEmpty()) {
+            changed = false;
+            for (Iterator<Map.Entry<String, List<Conversation>>> it = bySource.entrySet().iterator();
+                    it.hasNext();) {
+                Map.Entry<String, List<Conversation>> entry = it.next();
+                Conversation src = conversations.findById(entry.getKey()).orElse(null);
+                // 父级也是待补分叉（自身无标号且还有来源）→ 本轮跳过，下一轮补
+                boolean parentIsPendingFork = src != null && src.getForkedFrom() != null
+                        && src.getForkLabel() == null;
+                if (parentIsPendingFork) {
+                    continue;
+                }
+                String parentLabel = src == null ? null
+                        : (src.getForkLabel() == null || src.getForkLabel().isBlank()
+                                ? null : src.getForkLabel());
+                int n = 1;
+                for (Conversation f : entry.getValue()) {
+                    String label = parentLabel == null ? String.valueOf(n) : parentLabel + "-" + n;
+                    f.setForkLabel(label);
+                    f.setName(forkBaseName(f.getName()) + "（分叉" + label + "）");
+                    conversations.save(f);
+                    n++;
+                    changed = true;
+                }
+                it.remove();
+            }
+        }
+        if (!bySource.isEmpty()) {
+            log.warn("分叉标号补齐未收敛：残留 {} 组（父链异常）", bySource.size());
+        }
     }
 
     @Transactional(readOnly = true)
@@ -173,6 +271,124 @@ public class ConversationService {
             throw ApiException.badRequest("未知的聊天模式：" + mode);
         }
         return mode;
+    }
+
+    @Transactional
+    public ConversationDto setPlanConfirm(String id, boolean enabled) {
+        Conversation c = getEntity(id);
+        c.setPlanConfirm(enabled);
+        conversations.save(c);
+        return toDto(c);
+    }
+
+    /** 智能审批开关：开启时未经会话授权落库的受控操作申请先由审批官裁决（拿不准才弹卡交用户） */
+    @Transactional
+    public Map<String, Object> setReviewEnabled(String id, boolean enabled) {
+        Conversation c = getEntity(id);
+        c.setReviewEnabled(enabled);
+        conversations.save(c);
+        return Map.of("enabled", enabled);
+    }
+
+    public boolean reviewEnabled(String id) {
+        return conversations.findById(id)
+                .map(c -> c.getReviewEnabled() != null && c.getReviewEnabled())
+                .orElse(false);
+    }
+
+    /**
+     * 会话分叉：复制截至指定消息（含）的全部内容为全新活跃会话，原会话不动。
+     * uptoMessageId 为空 = 整卷分叉。成员、聊天模式、编排者、文件授权一并继承；
+     * 通道会话（微信/QQ）不支持。消息复制保留正文/思考/活动折叠条/引用/附件引用，新 id 新归属。
+     */
+    @Transactional
+    public ConversationDto fork(String id, String uptoMessageId) {
+        Conversation src = getEntity(id);
+        if (src.getChannel() != null && !src.getChannel().isBlank()) {
+            throw ApiException.badRequest("微信/QQ 通道会话不支持分叉");
+        }
+        long now = System.currentTimeMillis();
+        // 层级标号：取未被现存分支占用的最小序号（删除分叉后序号要能复用，按计数递增会撞号）；
+        // 分叉的分叉延续父层级（分叉1 → 子 1-1、1-2…）
+        int seq = nextForkSeq(src.getId());
+        String childLabel = (src.getForkLabel() == null || src.getForkLabel().isBlank())
+                ? String.valueOf(seq)
+                : src.getForkLabel() + "-" + seq;
+        // 名称剥掉源名称已有的「（分叉…）」后缀再追加本层标号，避免「（分叉1）（分叉1-1）」叠罗汉
+        Conversation c = baseConversation(src.getUserId(), now, src.getType(),
+                src.getCategory() == null ? CATEGORY_CHAT : src.getCategory(),
+                forkBaseName(src.getName()) + "（分叉" + childLabel + "）");
+        c.setChatMode(src.getChatMode() == null ? "passive" : src.getChatMode());
+        c.setHostAgentId(src.getHostAgentId());
+        c.setPlanConfirm(src.getPlanConfirm());
+        c.setReviewEnabled(src.getReviewEnabled());
+        c.setForkedFrom(src.getId());
+        c.setForkLabel(childLabel);
+        // 截止点：指定消息必须属于源会话
+        Long upto = null;
+        if (uptoMessageId != null && !uptoMessageId.isBlank()) {
+            Message cut = messages.findById(uptoMessageId)
+                    .filter(m -> m.getConversationId().equals(id))
+                    .orElseThrow(() -> ApiException.badRequest("分叉点消息不存在"));
+            upto = cut.getCreatedAt();
+        }
+        List<Message> source = messages.findByConversationIdOrderByCreatedAtAsc(id);
+        List<Message> copies = new ArrayList<>();
+        Map<String, String> copiedIds = new HashMap<>();
+        for (Message m : source) {
+            if (upto != null && (m.getCreatedAt() == null || m.getCreatedAt() > upto)) {
+                break;
+            }
+            Message copy = new Message();
+            copy.setId(Ids.next());
+            copiedIds.put(m.getId(), copy.getId());
+            copy.setConversationId(c.getId());
+            copy.setSenderType(m.getSenderType());
+            copy.setSenderId(m.getSenderId());
+            copy.setSenderName(m.getSenderName());
+            copy.setSenderRole(m.getSenderRole());
+            copy.setContent(m.getContent());
+            copy.setType(m.getType());
+            copy.setAttachments(m.getAttachments());
+            copy.setThinking(m.getThinking());
+            copy.setWebActivity(m.getWebActivity());
+            copy.setBrowseActivity(m.getBrowseActivity());
+            copy.setToolActivity(m.getToolActivity());
+            copy.setQuote(m.getQuote());
+            copy.setTaskId(m.getTaskId());
+            copy.setTaskName(m.getTaskName());
+            copy.setCreatedAt(m.getCreatedAt());
+            copies.add(copy);
+        }
+        if (!copies.isEmpty()) {
+            Message tail = copies.get(copies.size() - 1);
+            c.setLastMessage(tail.getContent() == null ? "" : tail.getContent());
+            c.setLastMessageAt(tail.getCreatedAt());
+        }
+        // 压缩状态继承：摘要照抄、水位重映射到分叉里的新消息 id——否则分叉把全部原始消息按未压缩
+        // 计入上下文直接爆表。水位消息不在复制范围（截断分叉切在更早处）时两者都不继承，由分叉自行压缩
+        String srcWatermark = src.getDigestWatermark();
+        if (srcWatermark != null && !srcWatermark.isBlank()) {
+            String mapped = copiedIds.get(srcWatermark);
+            if (mapped != null) {
+                c.setContextDigest(src.getContextDigest());
+                c.setDigestWatermark(mapped);
+            }
+        }
+        for (ConversationMember m : members.findByConversationIdOrderByCreatedAtAsc(id)) {
+            members.save(new ConversationMember(c.getId(), m.getAgentId(), now));
+        }
+        conversations.save(c);
+        if (!copies.isEmpty()) {
+            messages.saveAll(copies);
+        }
+        List<ConversationFileGrant> srcGrants = fileGrants.findByConversationIdOrderByGrantedAtAsc(id);
+        if (!srcGrants.isEmpty()) {
+            fileGrants.saveAll(srcGrants.stream()
+                    .map(g -> new ConversationFileGrant(c.getId(), g.getPath(), g.getType(), g.getName(), now))
+                    .toList());
+        }
+        return toDto(c);
     }
 
     @Transactional
@@ -329,13 +545,24 @@ public class ConversationService {
     public MessagePageDto page(String id, Long before, int limit, String taskId) {
         int size = Math.max(1, Math.min(limit, PAGE_MAX));
         boolean filtered = taskId != null && !taskId.isBlank();
-        List<Message> found = before == null
-                ? (filtered
-                        ? messages.findByConversationIdAndTaskIdOrderByCreatedAtDesc(id, taskId, PageRequest.of(0, size + 1))
-                        : messages.findByConversationIdOrderByCreatedAtDesc(id, PageRequest.of(0, size + 1)))
-                : (filtered
-                        ? messages.findByConversationIdAndTaskIdAndCreatedAtLessThanOrderByCreatedAtDesc(id, taskId, before, PageRequest.of(0, size + 1))
-                        : messages.findByConversationIdAndCreatedAtLessThanOrderByCreatedAtDesc(id, before, PageRequest.of(0, size + 1)));
+        // 任务线程总览只展示带任务归属的消息：无主的漏标消息（如历史错误提示）不该在任务页出现，
+        // 也不该让「按任务筛选后为空、总览却有内容」的自相矛盾观感
+        boolean taskThread = "task".equals(getEntity(id).getCategory());
+        boolean overview = taskThread && !filtered;
+        List<Message> found;
+        if (overview) {
+            found = before == null
+                    ? messages.findByConversationIdAndTaskIdIsNotNullOrderByCreatedAtDesc(id, PageRequest.of(0, size + 1))
+                    : messages.findByConversationIdAndTaskIdIsNotNullAndCreatedAtLessThanOrderByCreatedAtDesc(id, before, PageRequest.of(0, size + 1));
+        } else {
+            found = before == null
+                    ? (filtered
+                            ? messages.findByConversationIdAndTaskIdOrderByCreatedAtDesc(id, taskId, PageRequest.of(0, size + 1))
+                            : messages.findByConversationIdOrderByCreatedAtDesc(id, PageRequest.of(0, size + 1)))
+                    : (filtered
+                            ? messages.findByConversationIdAndTaskIdAndCreatedAtLessThanOrderByCreatedAtDesc(id, taskId, before, PageRequest.of(0, size + 1))
+                            : messages.findByConversationIdAndCreatedAtLessThanOrderByCreatedAtDesc(id, before, PageRequest.of(0, size + 1)));
+        }
         boolean hasMore = found.size() > size;
         List<Message> page = hasMore ? found.subList(0, size) : found;
         List<MessageDto> list = new ArrayList<>(page.stream().map(MessageDto::from).toList());
@@ -348,13 +575,20 @@ public class ConversationService {
         String agentId = "single".equals(c.getType()) && !ids.isEmpty() ? ids.get(0) : null;
         long lastRead = c.getLastReadAt() == null ? 0L : c.getLastReadAt();
         long unread = messages.countByConversationIdAndCreatedAtGreaterThanAndSenderTypeNot(c.getId(), lastRead, "user");
+        // 分叉来源名（「分叉自 ×××」跳转链接展示用）；仅分叉会话有，列表体量小可接受逐条回查
+        String forkSourceName = null;
+        if (c.getForkedFrom() != null) {
+            forkSourceName = conversations.findById(c.getForkedFrom())
+                    .map(p -> p.getName() == null ? "" : p.getName()).orElse(null);
+        }
         return new ConversationDto(c.getId(), c.getType(),
                 c.getCategory() == null ? CATEGORY_CHAT : c.getCategory(),
                 c.getName() == null ? "" : c.getName(), agentId,
                 ids, c.getChatMode() == null ? "passive" : c.getChatMode(), c.getHostAgentId(), c.isPinned(),
                 c.getLastMessage() == null ? "" : c.getLastMessage(),
                 c.getLastMessageAt(), unread, c.getArchivedAt(), c.getChannel(), c.getWechatPeer(), c.getQqPeer(),
-                c.getQqKind());
+                c.getQqKind(), c.getPlanConfirm() == null || c.getPlanConfirm(), c.getForkedFrom(),
+                c.getForkLabel(), forkSourceName);
     }
 
     private Conversation baseConversation(String userId, long now, String type, String category, String name) {

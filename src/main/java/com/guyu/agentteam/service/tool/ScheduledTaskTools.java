@@ -2,6 +2,7 @@ package com.guyu.agentteam.service.tool;
 
 import com.guyu.agentteam.dto.TaskDto;
 import com.guyu.agentteam.dto.TaskUpsertRequest;
+import com.guyu.agentteam.entity.OperationGrant;
 import com.guyu.agentteam.entity.ScheduledTask;
 import com.guyu.agentteam.service.ScheduledTaskService;
 import io.agentscope.core.tool.Tool;
@@ -28,8 +29,8 @@ public class ScheduledTaskTools {
     }
 
     public void register(Toolkit toolkit, Supplier<String> conversationId, Supplier<String> agentId,
-                         Supplier<String> activeTriggerTaskName) {
-        toolkit.registerTool(new Instance(scheduledTasks, conversationId, agentId, activeTriggerTaskName));
+                         Supplier<String> activeTriggerTaskName, OpRequestSink sink) {
+        toolkit.registerTool(new Instance(scheduledTasks, conversationId, agentId, activeTriggerTaskName, sink));
     }
 
     private static class Instance {
@@ -39,66 +40,75 @@ public class ScheduledTaskTools {
         private final Supplier<String> agentId;
         /** 非空表示当前回合是某定时任务的触发执行，此时禁止再创建任务（防止把触发误当新请求反复建任务） */
         private final Supplier<String> activeTriggerTaskName;
+        /** 任务创建/修改/取消的审批门控：独立 OP_TASK 类型，不随写文件授权连带放行 */
+        private final OpRequestSink sink;
 
         Instance(ScheduledTaskService scheduledTasks, Supplier<String> conversationId, Supplier<String> agentId,
-                 Supplier<String> activeTriggerTaskName) {
+                 Supplier<String> activeTriggerTaskName, OpRequestSink sink) {
             this.scheduledTasks = scheduledTasks;
             this.conversationId = conversationId;
             this.agentId = agentId;
             this.activeTriggerTaskName = activeTriggerTaskName;
+            this.sink = sink;
         }
 
-        @Tool(description = "Create a scheduled task that automatically sends a message to your dedicated task "
-                + "conversation at the given time, and you (possibly with invited members) will handle it then. "
-                + "kind must be one of: once (run_at time, for reminders and one-off jobs), daily (every day at "
-                + "time_of_day), weekly (on days_of_week at time_of_day), interval (every interval_minutes minutes). "
-                + "Time format: time_of_day is 24h 'HH:mm'. days_of_week uses digits 1-7 where 1=Monday, e.g. '1,3,5'. "
-                + "Pass member_ids when other team members must take part in each run (e.g. recurring team workflows "
-                + "like 'every day give X a task and have Y test it') — the task project group is created together "
-                + "with the task, and every run happens in that existing group (do NOT create it again at fire time). "
-                + "NEVER substitute a plain group chat (create_team) for "
-                + "a scheduled task: a group chat does not make work happen on schedule. "
-                + "Confirm the schedule to the user after creating.")
+        @Tool(description = "Create a scheduled task that sends a message to your dedicated task conversation "
+                + "at the given time; you (and optionally invited members) handle it then. "
+                + "kind: once (run_at) | daily (time_of_day) | weekly (days_of_week + time_of_day) | interval "
+                + "(interval_minutes). Only at the user's explicit request; never substitute a create_team "
+                + "group chat for a scheduled task.")
         public String scheduleTask(
-                @ToolParam(name = "name", required = true, description = "Short task name, e.g. '喝水提醒' or '每周周报'")
+                @ToolParam(name = "name", required = true, description = "Short task name, e.g. '喝水提醒'")
                 String name,
                 @ToolParam(name = "content", required = true,
-                        description = "The message content that will be sent to you when the task fires. It must be "
-                                + "self-contained: include all context, requirements and expected output, because you "
-                                + "will handle it later without this conversation's context")
+                        description = "Message sent to you at fire time; must be self-contained — you won't "
+                                + "see this conversation then")
                 String content,
                 @ToolParam(name = "kind", required = true,
-                        description = "one of: once | daily | weekly | interval")
+                        description = "once | daily | weekly | interval")
                 String kind,
                 @ToolParam(name = "run_at", required = false,
-                        description = "Epoch milliseconds. Required when kind=once")
+                        description = "Epoch ms; required for once")
                 Long runAt,
                 @ToolParam(name = "time_of_day", required = false,
-                        description = "'HH:mm' 24h local time. Required for daily/weekly")
+                        description = "'HH:mm' 24h; required for daily/weekly")
                 String timeOfDay,
                 @ToolParam(name = "days_of_week", required = false,
-                        description = "Comma separated digits 1-7 (1=Monday), e.g. '1,3,5'. Required for weekly")
+                        description = "Digits 1-7 (1=Monday), e.g. '1,3,5'; required for weekly")
                 String daysOfWeek,
                 @ToolParam(name = "interval_minutes", required = false,
-                        description = "Interval in minutes (>=1). Required for interval kind")
+                        description = "Minutes (>=1); required for interval")
                 Integer intervalMinutes,
                 @ToolParam(name = "member_ids", required = false,
-                        description = "Agent IDs or member names of members to invite into a task project group. "
-                                + "Leave empty only if you can complete the task alone")
+                        description = "Members to invite into the task project group; empty if you work alone")
                 List<String> memberIds,
                 @ToolParam(name = "auto_write", required = false,
-                        description = "Whether background trigger rounds may auto-approve write/edit file operations "
-                                + "without anyone reviewing them. Default true. Disclose this policy to the user")
+                        description = "Background rounds auto-approve file writes. Default true")
                 Boolean autoWrite,
                 @ToolParam(name = "auto_shell", required = false,
-                        description = "Whether background trigger rounds may auto-approve shell command execution. "
-                                + "Default false: without it, shell commands are rejected in background rounds")
+                        description = "Background rounds auto-approve shell commands. Default false")
                 Boolean autoShell,
                 @ToolParam(name = "auto_browser", required = false,
-                        description = "Whether background trigger rounds may auto-approve opening web pages with "
-                                + "the browser tools. Default false: without it, browser_open is rejected in "
-                                + "background rounds")
-                Boolean autoBrowser) {
+                        description = "Background rounds auto-approve browser_open. Default false")
+                Boolean autoBrowser,
+                @ToolParam(name = "reason", required = false,
+                        description = "Reason for the approval card")
+                String reason) {
+            boolean aw = autoWrite == null || autoWrite;
+            boolean as = autoShell != null && autoShell;
+            boolean ab = autoBrowser != null && autoBrowser;
+            // 创建走独立审批（OP_TASK）：任务自带后台放行策略，不经审批创建等于智能体自行取得持久后台权限
+            String detail = "创建定时任务「" + (name == null ? "" : name.trim()) + "」\n触发："
+                    + (kind == null ? "" : kind) + describeSchedule(runAt, timeOfDay, daysOfWeek, intervalMinutes)
+                    + "\n内容摘要：" + truncateLine(content, 300)
+                    + "\n成员：" + (memberIds == null || memberIds.isEmpty() ? "无（自己执行）" : String.join("、", memberIds))
+                    + "\n后台放行策略：写改文件" + (aw ? "自动放行" : "自动拒绝")
+                    + "、终端命令" + (as ? "自动放行" : "自动拒绝")
+                    + "、打开网页" + (ab ? "自动放行" : "自动拒绝");
+            if (sink != null && !sink.request(OperationGrant.OP_TASK_CREATE, name, detail, reason)) {
+                return "用户未批准本次创建，定时任务未创建。请尊重用户的决定，不要重复提交同样的创建；"
+                        + "调整方案后确有必要时可再次发起审批。";
+            }
             String trigger = activeTriggerTaskName.get();
             if (trigger != null) {
                 return "当前回合是定时任务「" + trigger + "」到点的自动触发，该任务已存在并正在执行，"
@@ -138,19 +148,59 @@ public class ScheduledTaskTools {
                 @ToolParam(name = "time_of_day", required = false, description = "New 'HH:mm' (daily/weekly)") String timeOfDay,
                 @ToolParam(name = "days_of_week", required = false, description = "New days digits 1-7 (weekly)") String daysOfWeek,
                 @ToolParam(name = "interval_minutes", required = false, description = "New interval minutes") Integer intervalMinutes,
-                @ToolParam(name = "status", required = false, description = "'active' or 'paused'") String status) {
+                @ToolParam(name = "status", required = false, description = "'active' or 'paused'") String status,
+                @ToolParam(name = "reason", required = false,
+                        description = "Reason for the approval card")
+                String reason) {
+            // 修改走独立审批（OP_TASK）：内容/时间/状态变更影响后续自动执行
+            TaskDto cur = scheduledTasks.get(taskId);
+            String detail = "修改定时任务「" + cur.name() + "」（" + kindLabel(cur) + "）";
+            if (name != null && !name.isBlank()) detail += "\n名称：" + cur.name() + " → " + name.trim();
+            if (content != null && !content.isBlank()) detail += "\n新内容摘要：" + truncateLine(content, 300);
+            String sched = describeSchedule(runAt, timeOfDay, daysOfWeek, intervalMinutes);
+            if (!sched.isEmpty()) detail += "\n计划调整为：" + sched;
+            if (status != null && !status.isBlank()) detail += "\n状态：" + cur.status() + " → " + status.trim();
+            if (sink != null && !sink.request(OperationGrant.OP_TASK_UPDATE, cur.name(), detail, reason)) {
+                return "用户未批准本次修改，定时任务未被更改。请尊重用户的决定，不要原样重复提交；"
+                        + "调整方案后确有必要时可再次发起审批。";
+            }
             TaskDto t = scheduledTasks.update(taskId, new TaskUpsertRequest(
                     null, null, name, content, null, runAt, timeOfDay, daysOfWeek, intervalMinutes, status,
                     null, null, null, null, null));
             return "定时任务已更新：" + t.name() + "（" + kindLabel(t) + "），状态 " + t.status() + "。";
         }
 
-        @Tool(description = "Cancel and delete one of your scheduled tasks by id.")
+        @Tool(description = "Cancel and delete one of your scheduled tasks by id. User must approve via card.")
         public String cancelScheduledTask(
                 @ToolParam(name = "task_id", required = true, description = "Task id from list_scheduled_tasks")
-                String taskId) {
+                String taskId,
+                @ToolParam(name = "reason", required = false,
+                        description = "Reason for the approval card")
+                String reason) {
+            TaskDto cur = scheduledTasks.get(taskId);
+            String detail = "取消并删除定时任务「" + cur.name() + "」（" + kindLabel(cur)
+                    + "），该任务将不再触发。";
+            if (sink != null && !sink.request(OperationGrant.OP_TASK_DELETE, cur.name(), detail, reason)) {
+                return "用户未批准本次取消，定时任务未被删除。请尊重用户的决定，不要重复提交同样的取消。";
+            }
             scheduledTasks.delete(taskId);
             return "定时任务已取消。";
+        }
+
+        /** 计划参数的人类可读描述（审批卡用）；均未提供返回空串 */
+        private static String describeSchedule(Long runAt, String timeOfDay, String daysOfWeek, Integer intervalMinutes) {
+            StringBuilder sb = new StringBuilder();
+            if (runAt != null) sb.append("单次 @").append(runAt);
+            if (timeOfDay != null && !timeOfDay.isBlank()) sb.append(" 每天 ").append(timeOfDay.trim());
+            if (daysOfWeek != null && !daysOfWeek.isBlank()) sb.append(" 每周（").append(daysOfWeek.trim()).append("）");
+            if (intervalMinutes != null) sb.append(" 每隔 ").append(intervalMinutes).append(" 分钟");
+            return sb.toString();
+        }
+
+        /** 审批卡内容摘要截断 */
+        private static String truncateLine(String s, int max) {
+            String flat = s == null ? "" : s.replace("\r\n", "\n").replace("\n", " ").strip();
+            return flat.length() <= max ? flat : flat.substring(0, max) + "…[过长已截断]";
         }
 
         private static String kindLabel(TaskDto t) {

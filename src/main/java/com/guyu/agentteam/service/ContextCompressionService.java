@@ -34,7 +34,7 @@ import java.util.stream.Collectors;
  * 上下文压缩：控制每轮注入模型的历史规模，两层机制。
  * 消息层（图片已阅）：用户消息里的图片在本回合被模型看过后标记 consumed，
  * 后续轮次只保留文字注记（需要重看可用 view_image 工具按需重注入）。
- * 历史层（滚动摘要）：注入字符超过预算时，把水位线之后较旧的一段消息连同旧摘要
+ * 历史层（滚动摘要）：注入 token 估算超过预算时，把水位线之后较旧的一段消息连同旧摘要
  * 一起用会话模型压缩成新摘要（digest，拼进 system prompt），水位线随之推进；
  * 压缩同步显性（compress_start/end 事件，前端气泡下方显示「正在压缩」），
  * 失败降级为纯截断（historyMsgs 按预算从最新往回取）并进入暂缓期，恢复后自动重试。
@@ -43,12 +43,13 @@ import java.util.stream.Collectors;
 public class ContextCompressionService {
 
     public static final boolean DEFAULT_ENABLED = true;
-    public static final int DEFAULT_BUDGET_CHARS = 50000;
-    /** 预算上下限（字符）：设置页以 K 为单位输入，范围 20K-500K */
-    private static final int BUDGET_MIN = 20000;
-    private static final int BUDGET_MAX = 500000;
+    /** 预算单位为 token（历史版本为字符，已随 token 口径切换迁移） */
+    public static final int DEFAULT_BUDGET_TOKENS = 100000;
+    /** 预算上下限（token）：设置页以 K tokens 为单位输入，范围 50K-1000K */
+    private static final int BUDGET_MIN = 50000;
+    private static final int BUDGET_MAX = 1000000;
     private static final String KEY = "context.compression";
-    /** 触发压缩时保留原文的近期消息字符预算（预算的一半），其余较旧部分滚入摘要 */
+    /** 触发压缩时保留原文的近期消息 token 预算（预算的一半），其余较旧部分滚入摘要 */
     private static final double SUFFIX_KEEP_RATIO = 0.5;
     /** 压缩触发线：注入总量（含系统提示词等不可压缩项）达到预算的 90% 即后台压缩 */
     private static final double COMPACT_TRIGGER_RATIO = 0.9;
@@ -97,30 +98,32 @@ public class ContextCompressionService {
         return new ContextCompressionDto(s.enabled(), s.budgetChars());
     }
 
+    /** 保存预算（enabled 参数保留兼容旧调用方，压缩现已强制常开、恒为 true） */
     public ContextCompressionDto save(boolean enabled, int budgetChars) {
         if (budgetChars < BUDGET_MIN || budgetChars > BUDGET_MAX) {
-            throw new ApiException(400, "上下文预算需在 " + (BUDGET_MIN / 1000) + "K-" + (BUDGET_MAX / 1000) + "K 字符之间");
+            throw new ApiException(400, "上下文预算需在 " + (BUDGET_MIN / 1000) + "K-" + (BUDGET_MAX / 1000) + "K tokens 之间");
         }
         String json;
         try {
-            json = mapper.writeValueAsString(new Settings(enabled, budgetChars));
+            json = mapper.writeValueAsString(new Settings(true, budgetChars));
         } catch (Exception e) {
             throw new ApiException(500, "保存上下文压缩设置失败");
         }
         store.write(KEY, json);
-        return new ContextCompressionDto(enabled, budgetChars);
+        return new ContextCompressionDto(true, budgetChars);
     }
 
+    /** 压缩强制常开：历史开关值一律忽略，只读预算 */
     public Settings load() {
         String json = store.read(KEY);
         if (json == null) {
-            return new Settings(DEFAULT_ENABLED, DEFAULT_BUDGET_CHARS);
+            return new Settings(true, DEFAULT_BUDGET_TOKENS);
         }
         try {
             Settings raw = mapper.readValue(json, Settings.class);
-            return new Settings(raw.enabled(), clamp(raw.budgetChars()));
+            return new Settings(true, clamp(raw.budgetChars()));
         } catch (Exception e) {
-            return new Settings(DEFAULT_ENABLED, DEFAULT_BUDGET_CHARS);
+            return new Settings(true, DEFAULT_BUDGET_TOKENS);
         }
     }
 
@@ -148,13 +151,13 @@ public class ContextCompressionService {
 
     /**
      * 是否需要压缩：已启用且不在失败暂缓期、模型预设可用，且总注入量达到预算的 90%。
-     * totalChars 是「系统提示词 + 拼装输入」的真实字符量（与指示条同一口径——含署名、
-     * QQ 发送者前缀、【系统行动记录】、附件完整注记等拼装文本；raw 正文粗估会少算这些，
-     * 出现指示条 90% 了后端还没到线的错位），且须有可滚入摘要的旧消息
+     * totalTokens 是「系统提示词 + 拼装输入」的 token 估算量（与指示条同一口径——估算对象须是
+     * 含署名、QQ 发送者前缀、【系统行动记录】、附件完整注记等拼装文本的 unscoped 输入，
+     * raw 正文粗估会少算这些，出现指示条 90% 了后端还没到线的错位），且须有可滚入摘要的旧消息
      * （单条消息就超出保留预算时只交截断兜底）。
      * 显性化提示（compress_start 是否该发）与压缩本体共用同一判定，两边口径永不打架。
      */
-    public boolean needsCompact(Conversation conv, Agent modelOwner, long totalChars) {
+    public boolean needsCompact(Conversation conv, Agent modelOwner, long totalTokens) {
         if (modelOwner == null || !load().enabled()) {
             return false;
         }
@@ -166,7 +169,7 @@ public class ContextCompressionService {
             return false;
         }
         Settings s = load();
-        if (totalChars < (long) (s.budgetChars() * COMPACT_TRIGGER_RATIO)) {
+        if (totalTokens < (long) (s.budgetChars() * COMPACT_TRIGGER_RATIO)) {
             return false;
         }
         List<Message> effective = afterWatermark(textMessages(conv.getId()), conv.getDigestWatermark());
@@ -179,8 +182,8 @@ public class ContextCompressionService {
      * modelOwner 提供压缩用的模型预设；失败记日志、进入暂缓期并降级为截断，后续轮照常回复。
      * 返回是否成功写入了新摘要（显性化据此告知前端成败）。
      */
-    public boolean compactIfNeeded(Conversation conv, Agent modelOwner, long totalChars) {
-        if (!needsCompact(conv, modelOwner, totalChars)) {
+    public boolean compactIfNeeded(Conversation conv, Agent modelOwner, long totalTokens) {
+        if (!needsCompact(conv, modelOwner, totalTokens)) {
             return false;
         }
         Settings s = load();
@@ -219,15 +222,15 @@ public class ContextCompressionService {
     }
 
     /**
-     * 溢出/保留的分界下标：从最新往回累计到保留预算（预算的一半）为止，
+     * 溢出/保留的分界下标：从最新往回累计到保留预算（预算的一半，token 估算口径）为止，
      * 其余较旧部分滚入摘要；最新一条永远保留原文（连它都超出保留预算时只压缩它之前的）。
      */
-    private static int suffixStartOf(List<Message> effective, int budgetChars) {
-        long keepBudget = (long) (budgetChars * SUFFIX_KEEP_RATIO);
+    private static int suffixStartOf(List<Message> effective, int budgetTokens) {
+        long keepBudget = (long) (budgetTokens * SUFFIX_KEEP_RATIO);
         int suffixStart = effective.size();
         long acc = 0;
         for (int i = effective.size() - 1; i >= 0; i--) {
-            acc += charsOf(effective.get(i));
+            acc += tokensOf(effective.get(i));
             if (acc > keepBudget) {
                 break;
             }
@@ -375,19 +378,11 @@ public class ContextCompressionService {
         return all;
     }
 
-    private long charsOf(List<Message> msgs) {
-        long n = 0;
-        for (Message m : msgs) {
-            n += charsOf(m);
-        }
-        return n;
-    }
-
-    /** 单条消息的注入字符估算（附件按每条 100 字符粗略计），预算截断与压缩触发共用同一口径 */
-    public static long charsOf(Message m) {
-        long n = m.getContent() == null ? 0 : m.getContent().length();
-        // 附件在 effectiveUserText 里会展开成注记文本，按每条 100 字符粗略估算
-        return n + 100L * Json.readAttachments(m.getAttachments()).size();
+    /** 单条消息的注入 token 估算（附件按每条 25 token 粗略计），预算截断与压缩保留共用同一口径 */
+    public static long tokensOf(Message m) {
+        long n = ConversationStreamSupport.estimateTokens(m.getContent());
+        // 附件在 effectiveUserText 里会展开成注记文本，以路径等 ASCII 为主（约 100 字符 ≈ 25 token）
+        return n + 25L * Json.readAttachments(m.getAttachments()).size();
     }
 
     /** 群成员 ID → 名称（历史署名与压缩记录共用） */

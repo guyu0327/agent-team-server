@@ -16,9 +16,11 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -42,23 +44,36 @@ public class SkillService {
     }
 
     public List<SkillSummaryDto> list() {
-        // 框架按 frontmatter 的 name 识别技能（getSkillId() 是 name@source），这里用来源目录关联
+        // 框架按 frontmatter 的 name 识别技能（getSkillId() 是 name@source），这里用来源目录关联；
+        // 多根扫描按优先级：同名（目录名或 frontmatter name）只展示最高优先级的，被遮蔽的标注 shadowed
         Map<Path, AgentSkill> parsed = new HashMap<>();
         for (AgentSkill s : support.repository().getAllSkills()) {
             s.getOriginDir().ifPresent(p -> parsed.put(p.toAbsolutePath().normalize(), s));
         }
-        try (Stream<Path> dirs = Files.list(support.skillsDir())) {
-            return dirs.filter(Files::isDirectory)
-                    .map(d -> toSummary(d, parsed.get(d.toAbsolutePath().normalize())))
-                    .filter(Objects::nonNull)
-                    .sorted(Comparator.comparing(SkillSummaryDto::name))
-                    .toList();
-        } catch (IOException e) {
-            throw new IllegalStateException("无法读取技能目录：" + e.getMessage(), e);
+        List<SkillSummaryDto> out = new ArrayList<>();
+        Set<String> seenIds = new HashSet<>();
+        Set<String> seenNames = new HashSet<>();
+        for (SkillSupport.SkillRoot root : support.roots()) {
+            if (!Files.isDirectory(root.dir())) continue;
+            try (Stream<Path> dirs = Files.list(root.dir())) {
+                for (Path d : dirs.filter(Files::isDirectory).toList()) {
+                    String id = d.getFileName().toString();
+                    if (!seenIds.add(id)) continue;
+                    AgentSkill skill = parsed.get(d.toAbsolutePath().normalize());
+                    String name = skill != null && !Str.isBlank(skill.getName()) ? skill.getName() : id;
+                    boolean shadowed = seenNames.contains(name);
+                    if (!shadowed) seenNames.add(name);
+                    SkillSummaryDto summary = toSummary(root, d, skill, shadowed);
+                    if (summary != null) out.add(summary);
+                }
+            } catch (IOException e) {
+                // 该根目录不存在/读取失败跳过
+            }
         }
+        return out.stream().sorted(Comparator.comparing(SkillSummaryDto::name)).toList();
     }
 
-    private SkillSummaryDto toSummary(Path dir, AgentSkill skill) {
+    private SkillSummaryDto toSummary(SkillSupport.SkillRoot root, Path dir, AgentSkill skill, boolean shadowed) {
         String id = dir.getFileName().toString();
         Path file = dir.resolve(SKILL_FILE);
         if (!Files.isRegularFile(file)) return null;
@@ -68,7 +83,8 @@ public class SkillService {
                 skill != null && skill.getDescription() != null ? skill.getDescription() : "",
                 updatedAt,
                 support.boundAgentNames(id).size(),
-                isGlobalDir(dir));
+                isGlobalDir(dir),
+                root.source(), root.label(), shadowed);
     }
 
     public SkillDetailDto get(String skillId) {
@@ -77,11 +93,13 @@ public class SkillService {
         String content = stripFrontmatter(readSafely(file));
         AgentSkill skill = parseQuietly(skillId);
         Path dir = skillDirOf(skillId);
+        SkillSupport.SkillRoot root = support.rootOf(skillId);
         return new SkillDetailDto(skillId,
                 skill != null && !Str.isBlank(skill.getName()) ? skill.getName() : skillId,
                 skill != null && skill.getDescription() != null ? skill.getDescription() : "",
                 content, mtimeOf(file), isGlobalDir(dir),
-                dir.toAbsolutePath().normalize().toString(), listResources(skillId));
+                dir.toAbsolutePath().normalize().toString(), listResources(skillId),
+                root.source(), root.label());
     }
 
     /**
@@ -210,7 +228,7 @@ public class SkillService {
             throw ApiException.badRequest("技能 ID 只能包含小写字母、数字、连字符和下划线，且以字母或数字开头");
         }
         String id = req.skillId().trim();
-        Path dir = support.skillsDir().resolve(id);
+        Path dir = support.canonicalDir().resolve(id);
         if (Files.exists(dir)) throw ApiException.badRequest("技能 ID 已存在：" + id);
         writeSkillFile(dir, req);
         return get(id);
@@ -292,12 +310,13 @@ public class SkillService {
         return content;
     }
 
-    /** 统一的 ID 校验 + 目录解析（防路径穿越：ID 含 ../ 等直接拒绝） */
+    /** 统一的目录解析（防路径穿越：ID 含 ../ 等直接拒绝），按优先级跨根定位技能所在目录 */
     private Path skillDirOf(String skillId) {
-        if (skillId == null || !ID_PATTERN.matcher(skillId).matches()) {
+        if (skillId == null || skillId.isBlank()
+                || skillId.contains("/") || skillId.contains("\\") || skillId.contains("..")) {
             throw ApiException.badRequest("非法的技能 ID");
         }
-        return support.skillsDir().resolve(skillId);
+        return support.dirOf(skillId);
     }
 
     private Path skillFileOf(String skillId) {

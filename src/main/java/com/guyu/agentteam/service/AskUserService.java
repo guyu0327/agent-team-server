@@ -104,7 +104,8 @@ public class AskUserService {
                     "agentId", agent.getId(),
                     "agentName", agent.getName(),
                     "question", question,
-                    "options", options));
+                    "options", options,
+                    "waitSeconds", WAIT_TIMEOUT.toSeconds()));
             appLogs.record(AppLog.TYPE_ASK_USER, conversationId, agent.getId(),
                     "「" + agent.getName() + "」向用户提问：" + question);
             String answer;

@@ -17,7 +17,7 @@ public class ModelPreset {
     @Id
     private String id;
     private String name;
-    /** 协议类型：openai-chat（对话）/ dashscope-image、openai-image（文生图） */
+    /** 协议类型：openai-chat / anthropic-chat / gemini-chat（对话）/ dashscope-image、openai-image、siliconflow-image（文生图） */
     private String protocol;
     private String baseUrl;
     @Convert(converter = DpapiStringConverter.class)

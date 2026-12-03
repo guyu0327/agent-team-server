@@ -29,6 +29,12 @@ public class Conversation {
     private String qqKind;
     /** 聊天模式：passive（默认）| free，仅群聊有意义 */
     private String chatMode;
+    /** 任务计划确认：开启（默认）时编排协作 create_team/delegate 前必须先提交计划经用户批准。
+     * 字段初始化为 true——新建会话的 INSERT 会显式带上全部列，列级 DEFAULT 兜不住 JPA 的显式 NULL */
+    private Boolean planConfirm = true;
+    /** 智能审批：开启时未经会话授权落库的受控操作申请先由审批官（独立审批模型，非智能体）裁决，
+     * 合理放行、不合理拒绝、拿不准才弹卡交用户；字段初始化为 false（默认关，同上 JPA 显式列缘由） */
+    private Boolean reviewEnabled = false;
     /** 群聊编排者（会话角色，不再绑定智能体全局身份）：被动模式由他协调，谁拉群谁默认是编排者；空=未设置，全员依次回复 */
     private String hostAgentId;
     private boolean pinned;
@@ -39,6 +45,10 @@ public class Conversation {
     private Long updatedAt;
     /** 历史会话归档时间：非空表示已归档（重置/解散/删除后进入历史），活跃查询一律排除 */
     private Long archivedAt;
+    /** 会话分叉来源：非空表示本会话是从该会话复制出的分支（列表打「分叉」标签、可跳回原会话） */
+    private String forkedFrom;
+    /** 分叉层级标号：根分支 1、2、3…；分叉的分叉延续父层级 1-1、1-1-1…（列表徽标与名称后缀用） */
+    private String forkLabel;
     /** 早期历史的滚动摘要（上下文压缩产物），非空时拼进智能体 system prompt */
     private String contextDigest;
     /** 摘要水位线：记录已被摘要覆盖的最后一条消息 id，其之前的消息不再注入上下文 */

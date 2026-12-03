@@ -78,9 +78,15 @@ public class SettingsController {
         return new WorkspaceSettingsDto(workspace.primaryRoot(), workspace.extraRoots());
     }
 
+    /** 主工作区迁移进度（改目录迁移走后台线程，前端轮询直到 done/failed） */
+    @GetMapping("/workspace/migrate")
+    public WorkspaceFileTools.MigrateProgress migrateProgress() {
+        return workspace.migrateProgress();
+    }
+
     @PutMapping("/workspace")
     public WorkspaceSettingsDto updateWorkspace(@RequestBody WorkspaceSettingsRequest req) {
-        workspace.updateSandbox(req.root(), req.extraDirs());
+        workspace.updateSandbox(req.root(), req.extraDirs(), req.migrate());
         return new WorkspaceSettingsDto(workspace.primaryRoot(), workspace.extraRoots());
     }
 

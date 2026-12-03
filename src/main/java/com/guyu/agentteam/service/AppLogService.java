@@ -22,7 +22,8 @@ import java.util.concurrent.TimeUnit;
 /**
  * 运行日志落库：业务线程只入内存队列，后台单线程批量写库，
  * 避免 SQLite 单连接被日志写入阻塞消息落库等主流程；队列满时丢弃最旧日志（保最新）。
- * 保留 30 天，每次批量写入后低频触发过期清理。
+ * 保留 30 天，每次批量写入后低频触发过期清理；采集范围由 {@link LogSettingsService} 把关，
+ * 关闭或未选中的类型在入队前即被丢弃（不入库自然不显示）。
  */
 @Service
 public class AppLogService {
@@ -37,6 +38,7 @@ public class AppLogService {
 
     private final AppLogRepository logs;
     private final TransactionTemplate tx;
+    private final LogSettingsService collectSettings;
     private final BlockingQueue<AppLog> queue = new LinkedBlockingQueue<>(QUEUE_CAPACITY);
     private final ExecutorService writer = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "app-log-writer");
@@ -47,9 +49,10 @@ public class AppLogService {
     private long lastRetentionAt = 0;
     private long lastDropWarnAt = 0;
 
-    public AppLogService(AppLogRepository logs, TransactionTemplate tx) {
+    public AppLogService(AppLogRepository logs, TransactionTemplate tx, LogSettingsService collectSettings) {
         this.logs = logs;
         this.tx = tx;
+        this.collectSettings = collectSettings;
     }
 
     @PostConstruct
@@ -81,10 +84,17 @@ public class AppLogService {
         }
     }
 
-    /** 记录一条运行日志（异步落库，失败静默，不影响业务） */
+    /** 记录一条运行日志（异步落库，失败静默，不影响业务）；采集开关把未选中的类型挡在入队前 */
     public void record(String type, String conversationId, String agentId, String content) {
         if (!running) {
             return;
+        }
+        try {
+            if (!collectSettings.load().allows(type)) {
+                return;
+            }
+        } catch (Exception e) {
+            // 设置读取失败按采集全部处理，不能因此丢日志
         }
         AppLog l = new AppLog();
         l.setId(Ids.next());
@@ -145,6 +155,36 @@ public class AppLogService {
         } catch (Exception e) {
             log.warn("过期日志清理失败: {}", e.getMessage());
         }
+    }
+
+    /**
+     * 手动清理：types 空＝全部类型；olderThanDays 空＝不限时间（全删）。返回删除条数。
+     * 清理动作是显式用户操作，直接同步执行（表小、删除快，不必走后台队列）。
+     */
+    public int cleanup(List<String> types, Integer olderThanDays) {
+        long before = olderThanDays == null
+                ? Long.MAX_VALUE
+                : System.currentTimeMillis() - olderThanDays * 86_400_000L;
+        boolean allTypes = types == null || types.isEmpty();
+        Integer removed = tx.execute(status -> allTypes
+                ? logs.deleteByCreatedAtBefore(before)
+                : logs.deleteByTypesBefore(types, before));
+        if (removed != null && removed > 0) {
+            log.info("手动清理运行日志 {} 条（类型={}，天数={}）", removed, allTypes ? "全部" : types, olderThanDays);
+        }
+        return removed == null ? 0 : removed;
+    }
+
+    /** 清理量预估：与 {@link #cleanup} 同口径，只数不删（前端选中类型/时间后实时显示将清理多少条） */
+    public long cleanupEstimate(List<String> types, Integer olderThanDays) {
+        long before = olderThanDays == null
+                ? Long.MAX_VALUE
+                : System.currentTimeMillis() - olderThanDays * 86_400_000L;
+        boolean allTypes = types == null || types.isEmpty();
+        Long count = tx.execute(status -> allTypes
+                ? logs.countByCreatedAtBefore(before)
+                : logs.countByTypeInAndCreatedAtBefore(types, before));
+        return count == null ? 0 : count;
     }
 
     private synchronized void dropWarn() {

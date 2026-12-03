@@ -696,7 +696,7 @@ public class QqChannelService {
 
     // ---------- 附件 ----------
 
-    /** 附件（v1 仅图片）直链下载落盘到主工作区「QQ接收」子目录（QQ 不加密，无解密步骤） */
+    /** 附件（v1 仅图片）直链下载落盘到主工作区「QQ接收」目录（与 files/ 同级，便于用户直接查看清理；QQ 不加密，无解密步骤） */
     private List<ConversationFileGrant> saveAttachments(Conversation conv, Inbound m) throws Exception {
         List<ConversationFileGrant> grants = new ArrayList<>();
         Path dir = Paths.get(fileTools.primaryRoot(), "QQ接收");

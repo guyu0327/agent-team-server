@@ -214,7 +214,7 @@ public class ComputerTools {
             boolean dbl = Boolean.TRUE.equals(doubleClick);
             String desc = (dbl ? "双击" : "单击") + "图像坐标 (" + x + ", " + y + ")";
             if (!sink.request(OperationGrant.OP_COMPUTER, desc,
-                    "即将移动并点击鼠标，期间请勿操作键鼠；坐标基于最近一次回传图像估算。")) {
+                    "即将移动并点击鼠标，期间请勿操作键鼠；坐标基于最近一次回传图像估算。", null)) {
                 return ToolResultBlock.error(DENIED);
             }
             java.awt.Dimension screen = java.awt.Toolkit.getDefaultToolkit().getScreenSize();
@@ -284,7 +284,7 @@ public class ComputerTools {
                         + "backspace/delete/home/end/pageup/pagedown/上下左右/f1~f12/字母数字/常见符号。";
             }
             if (!sink.request(OperationGrant.OP_COMPUTER, "按下按键 " + target,
-                    "即将在当前焦点窗口按键 " + target + "，请勿同时操作键盘。")) {
+                    "即将在当前焦点窗口按键 " + target + "，请勿同时操作键盘。", null)) {
                 return DENIED;
             }
             try {
@@ -317,7 +317,7 @@ public class ComputerTools {
             }
             String preview = content.length() > 80 ? content.substring(0, 80) + "…" : content;
             if (!sink.request(OperationGrant.OP_COMPUTER, "向当前焦点输入文本",
-                    "将通过剪贴板粘贴输入「" + preview + "」。注意：会覆盖系统剪贴板；请在目标输入框就位后放行。")) {
+                    "将通过剪贴板粘贴输入「" + preview + "」。注意：会覆盖系统剪贴板；请在目标输入框就位后放行。", null)) {
                 return DENIED;
             }
             try {

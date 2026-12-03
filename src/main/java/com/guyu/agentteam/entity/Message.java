@@ -36,5 +36,7 @@ public class Message {
     private String toolActivity;
     /** 思考过程全文（推理模型）：仅回看展示，不进对话上下文；超长截断，无思考为 null */
     private String thinking;
+    /** 引用快照 JSON：{"senderType":"user|agent","senderName":"…","content":"原文全文"}，发送时前端解析好显示名，无引用为 null */
+    private String quote;
     private Long createdAt;
 }

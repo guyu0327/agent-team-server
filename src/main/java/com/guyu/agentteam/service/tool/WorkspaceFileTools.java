@@ -1,9 +1,12 @@
 package com.guyu.agentteam.service.tool;
 
 import com.guyu.agentteam.common.ApiException;
+import com.guyu.agentteam.common.Json;
 import com.guyu.agentteam.entity.ConversationFileGrant;
+import com.guyu.agentteam.entity.Message;
 import com.guyu.agentteam.entity.OperationGrant;
 import com.guyu.agentteam.repository.ConversationFileGrantRepository;
+import com.guyu.agentteam.repository.MessageRepository;
 import com.guyu.agentteam.service.SettingsStore;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
@@ -14,6 +17,9 @@ import io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec;
 import io.agentscope.harness.agent.tool.FilesystemTool;
 import io.agentscope.harness.agent.tool.ShellExecuteTool;
 import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
@@ -26,7 +32,12 @@ import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.stream.Stream;
 
 /**
  * 智能体文件工具：路径沙箱 = 主工作区目录 + 白名单目录 + 当前会话的文件授权，
@@ -39,22 +50,58 @@ import java.util.function.Supplier;
 @Service
 public class WorkspaceFileTools {
 
+    private static final Logger log = LoggerFactory.getLogger(WorkspaceFileTools.class);
+
     public static final String KEY_ROOT = "workspace.root";
+    /** 最近一次迁移的源主根：库内引用修复（v3）的改写来源 */
+    public static final String KEY_ROOT_PREVIOUS = "workspace.root.previous";
     public static final String KEY_EXTRA_DIRS = "workspace.extraDirs";
 
     private final SettingsStore store;
     private final ConversationFileGrantRepository grants;
+    private final MessageRepository messages;
+    /** 运行日志：工具失败落 error 类条目（报错分层——模型侧简短建议，日志留全量线索） */
+    private final com.guyu.agentteam.service.AppLogService appLog;
     /** 未做过任何设置时使用的主工作区目录（来自 yaml） */
     private final Path defaultRoot;
 
     /** 允许读写的根目录，第一个是主工作区，其余是白名单目录 */
     private volatile List<Path> allowedRoots = List.of();
 
+    /** 迁移专用单线程：一次只有一个迁移在跑；跨盘搬移几 GB 可能持续几十秒，不能占着 HTTP 线程 */
+    private final ExecutorService mover = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "workspace-mover");
+        t.setDaemon(true);
+        return t;
+    });
+
+    /** 当前迁移进度；null=本次运行从未迁移过 */
+    private final AtomicReference<MigrateProgress> migrateState = new AtomicReference<>(null);
+
+    @PreDestroy
+    void shutdownMover() {
+        mover.shutdownNow();
+    }
+
+    /** 工作区迁移进度（前端轮询）；running 迁移中，done 成功收尾，failed 失败收尾（error 给前端展示） */
+    public record MigrateProgress(boolean running, boolean done, boolean failed, long totalBytes, long copiedBytes, String error) {
+    }
+
+    /** 供前端轮询的迁移进度 */
+    public MigrateProgress migrateProgress() {
+        MigrateProgress p = migrateState.get();
+        return p == null ? new MigrateProgress(false, false, false, 0, 0, null) : p;
+    }
+
     public WorkspaceFileTools(SettingsStore store,
                               ConversationFileGrantRepository grants,
+                              MessageRepository messages,
+                              com.guyu.agentteam.service.AppLogService appLog,
                               @Value("${app.workspace.root:./workspace}") String defaultRootDir) {
         this.store = store;
         this.grants = grants;
+        this.messages = messages;
+        this.appLog = appLog;
         this.defaultRoot = Paths.get(defaultRootDir).toAbsolutePath().normalize();
     }
 
@@ -79,10 +126,19 @@ public class WorkspaceFileTools {
         allowedRoots = List.copyOf(roots);
     }
 
-    /** 校验并应用新的沙箱范围：主目录可相对（相对进程工作目录），白名单必须绝对路径 */
-    public synchronized void updateSandbox(String rootDir, List<String> extraDirs) {
+    /**
+     * 校验并应用新的沙箱范围：主目录可相对（相对进程工作目录），白名单必须绝对路径。
+     * migrate=true 且主目录变更时，把旧主工作区的内容整体搬到新目录并改写消息附件与
+     * 文件授权里的旧绝对路径（历史引用不失效）。搬移走后台线程（几 GB 跨盘可能几十秒），
+     * 接口立刻返回，进度经 {@link #migrateProgress()} 轮询；迁移全部就位后才切换沙箱落库。
+     */
+    public synchronized void updateSandbox(String rootDir, List<String> extraDirs, boolean migrate) {
         if (rootDir == null || rootDir.isBlank()) {
             throw ApiException.badRequest("主工作区目录不能为空");
+        }
+        MigrateProgress cur = migrateState.get();
+        if (cur != null && cur.running()) {
+            throw new ApiException(409, "工作区迁移正在进行中，请等待完成后再修改设置");
         }
         Set<Path> roots = new LinkedHashSet<>();
         roots.add(Paths.get(rootDir.trim()).toAbsolutePath().normalize());
@@ -101,9 +157,277 @@ public class WorkspaceFileTools {
         } catch (IOException e) {
             throw ApiException.badRequest("无法创建目录：" + e.getMessage());
         }
-        store.write(KEY_ROOT, list.get(0).toString());
-        store.write(KEY_EXTRA_DIRS, String.join("\n", list.stream().skip(1).map(Path::toString).toList()));
-        allowedRoots = List.copyOf(list);
+        Path oldRoot = allowedRoots.get(0);
+        Path newRoot = list.get(0);
+        if (migrate && !newRoot.equals(oldRoot)) {
+            migrateState.set(new MigrateProgress(true, false, false, 0, 0, null));
+            mover.execute(() -> runMigration(oldRoot, newRoot, list));
+            return;
+        }
+        applyRoots(list);
+    }
+
+    /** 沙箱范围落库并生效（普通保存与迁移完成共用） */
+    private synchronized void applyRoots(List<Path> roots) {
+        store.write(KEY_ROOT, roots.get(0).toString());
+        store.write(KEY_EXTRA_DIRS, String.join("\n", roots.stream().skip(1).map(Path::toString).toList()));
+        allowedRoots = List.copyOf(roots);
+    }
+
+    /** 迁移线程体：先量总大小，再逐项搬移回报进度，成功后改写库内引用并切换沙箱 */
+    private void runMigration(Path oldRoot, Path newRoot, List<Path> roots) {
+        try {
+            long total = dirSize(oldRoot);
+            ProgressMeter meter = new ProgressMeter(total);
+            meter.publish();
+            moveWorkspace(oldRoot, newRoot, meter);
+            store.write(KEY_ROOT_PREVIOUS, oldRoot.toString());
+            rewriteReferences(oldRoot, newRoot);
+            applyRoots(roots);
+            migrateState.set(new MigrateProgress(false, true, false, total, meter.copied, null));
+            log.info("主工作区已迁移：{} -> {}，共 {} 字节", oldRoot, newRoot, meter.copied);
+        } catch (Exception e) {
+            log.warn("主工作区迁移失败：{}", e.toString(), e);
+            migrateState.set(new MigrateProgress(false, false, true, 0, 0, e.getMessage()));
+        }
+    }
+
+    /**
+     * 迁移进度累加器：逐文件累加已迁移字节并发布到 migrateState。
+     * 限频 200ms——前端 400ms 轮询，每文件都发纯属浪费；最后一次加完停在了限频窗口内，
+     * 由收尾的 done 快照兜底（自带精确 copied）。
+     */
+    private final class ProgressMeter {
+        final long total;
+        long copied;
+        long lastPublish;
+
+        ProgressMeter(long total) {
+            this.total = total;
+        }
+
+        synchronized void add(long n) {
+            copied += n;
+            long now = System.currentTimeMillis();
+            if (now - lastPublish >= 200) {
+                lastPublish = now;
+                publish();
+            }
+        }
+
+        void publish() {
+            migrateState.set(new MigrateProgress(true, false, false, total, copied, null));
+        }
+    }
+
+    /** 旧工作区总大小（迁移进度分母）；点开头目录跳过（与搬移范围一致） */
+    private long dirSize(Path root) {
+        long[] total = {0};
+        try {
+            Files.walkFileTree(root, new java.nio.file.SimpleFileVisitor<>() {
+                @Override
+                public java.nio.file.FileVisitResult preVisitDirectory(Path dir, java.nio.file.attribute.BasicFileAttributes attrs) {
+                    // 根目录本身不算（名字可能带点），只跳过内部的点目录
+                    return dir.equals(root) || !dir.getFileName().toString().startsWith(".")
+                            ? java.nio.file.FileVisitResult.CONTINUE
+                            : java.nio.file.FileVisitResult.SKIP_SUBTREE;
+                }
+
+                @Override
+                public java.nio.file.FileVisitResult visitFile(Path p, java.nio.file.attribute.BasicFileAttributes attrs) {
+                    total[0] += attrs.size();
+                    return java.nio.file.FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public java.nio.file.FileVisitResult visitFileFailed(Path file, IOException exc) {
+                    return java.nio.file.FileVisitResult.CONTINUE;
+                }
+            });
+        } catch (IOException ignored) {
+            // 读不全按已读部分算
+        }
+        return total[0];
+    }
+
+    /** 旧主工作区内容逐项搬入新目录：重名或被占用（如正在产出的文件）的留在原地不报错 */
+    private void moveWorkspace(Path oldRoot, Path newRoot, ProgressMeter meter) {
+        try (Stream<Path> list = Files.list(oldRoot)) {
+            for (Path p : list.toList()) {
+                String name = p.getFileName().toString();
+                if (name.startsWith(".")) {
+                    continue;
+                }
+                Path target = newRoot.resolve(name);
+                if (Files.exists(target)) {
+                    continue;
+                }
+                try {
+                    moveRecursively(p, target, meter);
+                } catch (IOException ignored) {
+                    // 单项搬不动留在旧目录，不中断整体迁移
+                }
+            }
+        } catch (IOException e) {
+            throw ApiException.badRequest("旧工作区读取失败：" + e.getMessage());
+        }
+    }
+
+    /**
+     * 目录/文件的完整搬移。java 的 Files.move 对目录跨盘符（C:→D:）不支持，
+     * 非空目录会直接抛 DirectoryNotEmptyException——主工作区常从一个盘换到另一个盘，
+     * 必须自实现：目录递归逐项搬（文件级 move 跨盘会自动回退为复制+删除），搬空后删掉源目录。
+     */
+    private void moveRecursively(Path src, Path dst, ProgressMeter meter) throws IOException {
+        if (Files.isRegularFile(src)) {
+            long size = Files.size(src);
+            Files.move(src, dst);
+            meter.add(size);
+            return;
+        }
+        Files.createDirectories(dst);
+        IOException failure = null;
+        try (Stream<Path> list = Files.list(src)) {
+            for (Path child : list.toList()) {
+                Path t = dst.resolve(child.getFileName().toString());
+                try {
+                    if (Files.isDirectory(child)) {
+                        moveRecursively(child, t, meter);
+                    } else {
+                        long size = Files.size(child);
+                        Files.move(child, t);
+                        meter.add(size);
+                    }
+                } catch (IOException e) {
+                    failure = e; // 单个子项搬不动（被占用）：留在原地，继续搬其余
+                }
+            }
+        }
+        if (failure != null) {
+            return; // 有残留子项：源目录留着，视为本项未迁移
+        }
+        try {
+            Files.delete(src);
+        } catch (IOException ignored) {
+            // 源目录删不掉（句柄未释放）不影响：内容已就位
+        }
+    }
+
+    /**
+     * 主目录搬移后的库内路径改写（消息正文/附件/工具活动 JSON、会话文件授权），旧根前缀整体换成新根。
+     * 护栏：目标文件真实存在才改写——个别文件搬移失败时，其引用保持指向旧位置，不制造断链。
+     */
+    public void rewriteReferences(Path oldRoot, Path newRoot) {
+        Function<String, String> rewrite = raw -> {
+            if (raw == null || raw.isBlank()) {
+                return raw;
+            }
+            Path p;
+            try {
+                p = Paths.get(raw).toAbsolutePath().normalize();
+            } catch (Exception e) {
+                return raw;
+            }
+            if (!p.startsWith(oldRoot)) {
+                return raw;
+            }
+            Path rel = oldRoot.relativize(p);
+            if (rel.getNameCount() == 0) {
+                return raw;
+            }
+            Path np = newRoot.resolve(rel);
+            return Files.exists(np) ? np.toString() : raw;
+        };
+        for (Message m : messages.findAll()) {
+            boolean dirty = false;
+            // 正文里的路径（生图以 ![image](绝对路径) 嵌进回复文本）按同一护栏改写
+            String content = rewriteInText(m.getContent(), oldRoot, rewrite, false);
+            if (content != m.getContent()) {
+                m.setContent(content);
+                dirty = true;
+            }
+            String json = m.getAttachments();
+            if (json != null && !json.isBlank()) {
+                List<Json.Attachment> list = Json.readAttachments(json);
+                if (list != null && !list.isEmpty()) {
+                    List<Json.Attachment> out = null;
+                    for (int i = 0; i < list.size(); i++) {
+                        Json.Attachment a = list.get(i);
+                        String np = rewrite.apply(a.path());
+                        if (!np.equals(a.path())) {
+                            if (out == null) {
+                                out = new ArrayList<>(list);
+                            }
+                            out.set(i, new Json.Attachment(np, a.type(), a.name(), a.consumed()));
+                        }
+                    }
+                    if (out != null) {
+                        m.setAttachments(Json.writeAttachments(out));
+                        dirty = true;
+                    }
+                }
+            }
+            // 工具调用目标 JSON（列路径的折叠条等）：JSON 转义形态的反斜杠按转义口径匹配
+            String activity = rewriteInText(m.getToolActivity(), oldRoot, rewrite, true);
+            if (activity != m.getToolActivity()) {
+                m.setToolActivity(activity);
+                dirty = true;
+            }
+            if (dirty) {
+                messages.save(m);
+            }
+        }
+        for (ConversationFileGrant g : grants.findAll()) {
+            String np = rewrite.apply(g.getPath());
+            if (np.equals(g.getPath())) {
+                continue;
+            }
+            // path 是复合主键的一部分，不能原地改：先插新再删旧（插新失败旧授权仍在，不丢授权）
+            try {
+                grants.save(new ConversationFileGrant(
+                        g.getConversationId(), np, g.getType(), g.getName(), g.getGrantedAt()));
+                grants.delete(g);
+            } catch (Exception ignored) {
+                // 改写失败的授权保留旧值，不影响目录切换本身
+            }
+        }
+    }
+
+    /** 在自由文本里扫描以旧根为前缀的路径并按护栏改写；jsonEscaped 时按 JSON 反斜杠转义口径匹配与回写 */
+    private String rewriteInText(String raw, Path oldRoot, Function<String, String> rewrite, boolean jsonEscaped) {
+        if (raw == null || raw.isBlank()) {
+            return raw;
+        }
+        // 库内两种写法并存（早期消息正文用正斜杠、新消息与 JSON 用反斜杠），分隔符两侧都匹配；
+        // JSON 转义形态下一个分隔符占两字符，用 {1,2} 兼容。
+        // 不能对整条路径 Pattern.quote 后替换反斜杠——\Q/\E 标记本身含反斜杠会被一并打碎，
+        // 逐段 quote 再用分隔符字符类拼接
+        String sep = jsonEscaped ? "[/\\\\]{1,2}" : "[/\\\\]";
+        String[] parts = oldRoot.toString().split(java.util.regex.Pattern.quote("\\"));
+        StringBuilder quoted = new StringBuilder();
+        for (int i = 0; i < parts.length; i++) {
+            if (i > 0) {
+                quoted.append(sep);
+            }
+            quoted.append(java.util.regex.Pattern.quote(parts[i]));
+        }
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile(quoted + "[^\\s\"')<>|*?!]*").matcher(raw);
+        StringBuilder sb = new StringBuilder();
+        int last = 0;
+        while (m.find()) {
+            String found = m.group();
+            String plain = jsonEscaped ? found.replace("\\\\", "\\") : found;
+            String np = rewrite.apply(plain);
+            sb.append(raw, last, m.start());
+            if (np.equals(plain)) {
+                sb.append(found);
+            } else {
+                sb.append(jsonEscaped ? np.replace("\\", "\\\\") : np);
+            }
+            last = m.end();
+        }
+        sb.append(raw, last, raw.length());
+        return sb.toString();
     }
 
     private void ensureDirs(List<Path> roots) throws IOException {
@@ -115,6 +439,11 @@ public class WorkspaceFileTools {
     /** 当前生效的主工作区目录（绝对路径） */
     public String primaryRoot() {
         return allowedRoots.get(0).toString();
+    }
+
+    /** 从未改过设置时的默认主工作区（应用数据目录下的 workspace） */
+    public Path defaultWorkspaceRoot() {
+        return defaultRoot;
     }
 
     /** 当前生效的白名单目录（绝对路径） */
@@ -162,7 +491,9 @@ public class WorkspaceFileTools {
                 .append("grep_files（按内容搜索文件）、glob_files（按通配符查找文件）、list_files（列出目录内容）、")
                 .append("view_image（查看图片：把 png/jpg 等图片文件重新注入为可看的图像，适用于重看已阅的历史图片）。")
                 .append("相对路径相对于主工作区根目录 ").append(primaryRoot())
-                .append("；绝对路径允许当且仅当位于主工作区或白名单目录");
+                .append("；绝对路径允许当且仅当位于主工作区或白名单目录")
+                .append("。新生成的文件请统一保存到 files/ 目录下，按项目或功能建子目录归类")
+                .append("（如 files/市场调研/报告.md、files/代码/订单系统/），不要散落在主工作区根目录，方便用户查找与清理");
         List<String> extras = extraRoots();
         if (extras.isEmpty()) {
             sb.append("。");
@@ -205,22 +536,29 @@ public class WorkspaceFileTools {
 
     /** 会话作用域的框架文件工具：沙箱 = 主工作区 + 白名单 + 本会话授权，write/edit 需审批 */
     public FilesystemTool toolsFor(String conversationId, OpRequestSink sink) {
-        return routingTools(() -> allowedRootsFor(conversationId), sink);
+        return routingTools(() -> allowedRootsFor(conversationId), sink, () -> conversationId);
     }
 
     /** 动态作用域（编排者）：每次工具调用解析当前协作目标会话，建群后切目标、群内撤销立即生效 */
     public FilesystemTool toolsFor(Supplier<String> conversationId, OpRequestSink sink) {
-        return routingTools(() -> allowedRootsFor(conversationId.get()), sink);
+        return routingTools(() -> allowedRootsFor(conversationId.get()), sink, conversationId);
     }
 
     /** 注册 shell 命令工具（execute）：working_directory 相对主工作区解析，默认 30 秒超时，需审批 */
     public void registerShellTool(Toolkit toolkit, Supplier<String> conversationId, OpRequestSink sink) {
         toolkit.registerTool(new GatedShellTool(
                 new ShellExecuteTool(new LocalFilesystemWithShell(allowedRoots.get(0))),
-                conversationId, sink));
+                conversationId, sink, appLog));
     }
 
-    private FilesystemTool routingTools(Supplier<List<Path>> rootsSupplier, OpRequestSink sink) {
+    /** 注册 delete_file 工具：沙箱内文件/空目录永久删除，独立授权类型（OP_FILE_DELETE） */
+    public void registerDeleteTool(Toolkit toolkit, Supplier<String> conversationId, OpRequestSink sink) {
+        new GatedDeleteTool(() -> allowedRootsFor(conversationId.get()), conversationId, sink, appLog)
+                .register(toolkit);
+    }
+
+    private FilesystemTool routingTools(Supplier<List<Path>> rootsSupplier, OpRequestSink sink,
+                                        Supplier<String> conversationId) {
         AbstractFilesystem routing = (AbstractFilesystem) Proxy.newProxyInstance(
                 WorkspaceFileTools.class.getClassLoader(), new Class<?>[]{AbstractFilesystem.class},
                 (proxy, method, args) -> {
@@ -232,13 +570,32 @@ public class WorkspaceFileTools {
                             default -> "RoutingFilesystem@" + System.identityHashCode(proxy);
                         };
                     }
-                    Object denied = gateIfControlled(method.getName(), args, sink);
+                    Object denied = gateIfControlled(method.getName(), args, sink, conversationId);
                     if (denied != null) {
                         return denied;
                     }
                     List<Path> roots = rootsSupplier.get();
                     Path target = targetPathOf(method.getName(), args);
-                    return method.invoke(filesystemFor(roots, target), args);
+                    try {
+                        return method.invoke(filesystemFor(roots, target), args);
+                    } catch (java.lang.reflect.InvocationTargetException e) {
+                        // 不接住会让代理包成 UndeclaredThrowableException，模型只看到异常类名看不懂原因；
+                        // 转成可读文本（受检异常取原因消息，无消息退回类名）
+                        Throwable c = e.getCause() == null ? e : e.getCause();
+                        String msg = c.getMessage() == null || c.getMessage().isBlank()
+                                ? c.getClass().getSimpleName() + "（" + method.getName() + " 执行失败）"
+                                : c.getMessage();
+                        try {
+                            appLog.record("error", conversationId.get(), null,
+                                    "文件工具 " + method.getName() + " 失败：" + ToolResultText.truncate(msg, 2000));
+                        } catch (Exception ignored) {
+                            // 日志失败不影响工具结果返回
+                        }
+                        if (c instanceof RuntimeException re) {
+                            throw re;
+                        }
+                        throw new RuntimeException(msg, c);
+                    }
                 });
         return new FilesystemTool(routing);
     }
@@ -247,7 +604,8 @@ public class WorkspaceFileTools {
      * write/edit 为受控操作：先经审批（弹卡片阻塞等用户决定），未批准直接返回 fail 结果不落盘。
      * 返回 null 表示非受控操作或已获批准，继续正常调用。
      */
-    private Object gateIfControlled(String method, Object[] args, OpRequestSink sink) {
+    private Object gateIfControlled(String method, Object[] args, OpRequestSink sink,
+                                    Supplier<String> conversationId) {
         if (sink == null) {
             return null;
         }
@@ -261,20 +619,33 @@ public class WorkspaceFileTools {
                 detail = strArg(args, 2);
             }
             case "edit" -> {
+                // 框架死循环防线：harness 的 countOccurrences 用「indexOf 命中即从命中处继续」计数，
+                // old_string 为空串时 indexOf("", from) 永远返回 from 本身、步长为 0，整线程 100% CPU
+                // 永久空转（工具 120 分钟超时也救不了——紧密循环不响应中断）。模型偶尔想「在开头插入」
+                // 就传空串，这里在审批之前直接拦下并给出正确做法，不让 doomed 调用进审批链
+                String old = strArg(args, 2);
+                if (old == null || old.isEmpty()) {
+                    appLog.record("error", conversationId.get(), null,
+                            "edit_file 已拦截：old_string 为空会触发框架死循环（模型想插入内容应改用 write_file 或带锚定原文）");
+                    return EditResult.fail("edit_file 的 old_string 不能为空。要插入新内容请改用 write_file 重写全文，"
+                            + "或在 old_string 中给出要锚定的具体原文（new_string 可在锚定文本基础上增删）");
+                }
                 opType = OperationGrant.OP_EDIT;
                 target = strArg(args, 1);
-                detail = "原文：\n" + strArg(args, 2) + "\n改为：\n" + strArg(args, 3);
+                detail = "原文：\n" + old + "\n改为：\n" + strArg(args, 3);
             }
             default -> {
                 return null;
             }
         }
-        if (sink.request(opType, target, detail)) {
+        if (sink.request(opType, target, detail, null)) {
             return null;
         }
         return OperationGrant.OP_EDIT.equals(opType)
-                ? EditResult.fail("用户未批准本次修改，文件未被更改。请尊重用户的决定，不要重复提交同样的修改。")
-                : WriteResult.fail("用户未批准本次写入，文件未被写入。请尊重用户的决定，不要重复提交同样的写入。");
+                ? EditResult.fail("用户未批准本次修改，文件未被更改。请尊重用户的决定，"
+                        + "不要原样重复提交；调整方案后确有必要时可再次发起审批。")
+                : WriteResult.fail("用户未批准本次写入，文件未被写入。请尊重用户的决定，"
+                        + "不要原样重复提交；调整方案后确有必要时可再次发起审批。");
     }
 
     private String strArg(Object[] args, int index) {

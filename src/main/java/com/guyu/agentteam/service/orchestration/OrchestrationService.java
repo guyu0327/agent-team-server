@@ -28,6 +28,7 @@ import com.guyu.agentteam.service.SkillSupport;
 import com.guyu.agentteam.service.tool.BrowserTools;
 import com.guyu.agentteam.service.tool.ComputerTools;
 import com.guyu.agentteam.service.tool.ImageGenerationTools;
+import com.guyu.agentteam.service.tool.McpServerTools;
 import com.guyu.agentteam.service.tool.OpRequestSink;
 import com.guyu.agentteam.service.tool.ScheduledTaskTools;
 import com.guyu.agentteam.service.tool.ViewImageTools;
@@ -97,8 +98,10 @@ public class OrchestrationService {
     private final com.guyu.agentteam.service.tool.SkillTools skillTools;
     private final BrowserTools browserTools;
     private final ComputerTools computerTools;
+    private final com.guyu.agentteam.service.PlanConfirmService planConfirm;
     private final com.guyu.agentteam.service.tool.AskUserTools askUserTools;
     private final com.guyu.agentteam.service.AskUserService askUsers;
+    private final com.guyu.agentteam.service.McpServerService mcpServers;
     /** 进行中的编排运行：会话ID（含协作中创建的项目群ID）→ 运行句柄，用于用户终止 */
     private final Map<String, RunHandle> runs = new ConcurrentHashMap<>();
 
@@ -118,7 +121,9 @@ public class OrchestrationService {
                                 BrowserTools browserTools,
                                 com.guyu.agentteam.service.tool.AskUserTools askUserTools,
                                 com.guyu.agentteam.service.AskUserService askUsers,
-                                ComputerTools computerTools) {
+                                ComputerTools computerTools,
+                                com.guyu.agentteam.service.McpServerService mcpServers,
+                                com.guyu.agentteam.service.PlanConfirmService planConfirm) {
         this.agents = agents;
         this.members = members;
         this.support = support;
@@ -143,6 +148,8 @@ public class OrchestrationService {
         this.askUserTools = askUserTools;
         this.askUsers = askUsers;
         this.computerTools = computerTools;
+        this.mcpServers = mcpServers;
+        this.planConfirm = planConfirm;
     }
 
     public void run(SseEmitter emitter, Conversation conv, Agent orchestrator, ModelPreset preset,
@@ -152,6 +159,7 @@ public class OrchestrationService {
         RunHandle handle = new RunHandle();
         handle.taskTag = taskTag;
         handle.orchestratorName = orchestrator.getName();
+        handle.mode = "single".equals(conv.getType()) ? "task" : "team";
         handle.keys.add(conv.getId());
         runs.put(conv.getId(), handle);
         // 协作目标会话：默认是当前会话，create_team 后切到项目群
@@ -160,8 +168,7 @@ public class OrchestrationService {
 
         // 单聊横幅显示「执行任务」：编排者还没真正协调谁；建群（create_team）后才切「协调团队」。
         // 任务协作群（collab 轮的 group 会话）从一开始就是团队协作
-        sendCoordination(emitter, "coordination_start", orchestrator, conv.getId(),
-                "single".equals(conv.getType()) ? "task" : "team");
+        sendCoordination(emitter, "coordination_start", orchestrator, conv.getId(), handle.mode);
         // 最多三轮（首次 + 两次纠正）：任务触发轮若没有真实执行证据（纯文本收场、只调用了被拒绝/只读的工具、
         // 或协作任务没委派成员自己包揽），追加纠正指令自动重试；重试预算耗尽仍在群里明确报错，不留无声结束。
         // 仅限真正的定时任务轮（taskId 非空）：微信等后台通道只是借 TaskTag 携带放行策略，闲聊无需执行证据
@@ -190,7 +197,7 @@ public class OrchestrationService {
             String err = taskTag.collab()
                     ? "「" + orchestrator.getName() + "」任务触发连续三轮未实际委派成员执行，本轮任务已中止"
                     : "「" + orchestrator.getName() + "」任务触发连续三轮未实际执行，本轮任务已中止";
-            support.persistError(conv, orchestrator, err);
+            support.persistError(conv, orchestrator, err, null, taskTag);
             support.send(emitter, "reply_error", Map.of(
                     "agentId", orchestrator.getId(),
                     "error", err,
@@ -203,7 +210,7 @@ public class OrchestrationService {
         if (!handle.stopRequested.get()) {
             compression.markImagesConsumed(conv.getId());
         }
-        sendCoordination(emitter, "coordination_end", orchestrator, conv.getId(), null);
+        sendCoordination(emitter, "coordination_end", orchestrator, conv.getId(), handle.mode);
         String groupId = createdGroupId.get();
         if (groupId != null) {
             sendCoordinationForGroup(emitter, "coordination_end", orchestrator, groupId);
@@ -239,19 +246,23 @@ public class OrchestrationService {
         }
 
         Toolkit toolkit = new Toolkit();
+        // 失败结果留痕：幻觉工具名（框架层 "Tool not found"）此前运行日志无记录、活动记录无原因
+        support.wireToolErrorLog(toolkit, seg.toolErrorTexts, target.get().getId(), orchestrator);
         // 文件工具作用域跟随当前协作目标会话：建群前用发起会话授权，建群后切到项目群，群里的撤销立即生效。
         // 任务触发回合（taskTag 非空）是后台自动执行：按任务配置自动放行写改/命令，而非等待无人响应的审批卡片
         boolean background = taskTag != null;
         boolean fromWechat = taskTag != null && taskTag.taskId() == null;
-        OpRequestSink sink = (opType, opTarget, detail) -> {
-            boolean allowed = approval.approve(emitter, orchestrator, target.get().getId(), opType, opTarget, detail,
+        OpRequestSink sink = (opType, opTarget, detail, reason) -> {
+            boolean allowed = approval.approve(emitter, orchestrator, target.get().getId(), opType, opTarget, detail, reason,
                     background, taskTag != null && taskTag.autoWrite(), taskTag != null && taskTag.autoShell(),
-                    taskTag != null && taskTag.autoBrowser());
+                    taskTag != null && taskTag.autoBrowser(), seg.toolLog);
             if (allowed) executed.set(true);
             return allowed;
         };
         toolkit.registerTool(fileTools.toolsFor(() -> target.get().getId(), sink));
         fileTools.registerShellTool(toolkit, () -> target.get().getId(), sink);
+        fileTools.registerDeleteTool(toolkit, () -> target.get().getId(), sink);
+        new McpServerTools(mcpServers, sink).register(toolkit);
         imageTools.register(toolkit, orchestrator, support.imageListener(emitter, () -> target.get().getId(), orchestrator));
         viewTools.register(toolkit, () -> target.get().getId());
         webTools.register(toolkit, support.webListener(emitter, () -> target.get().getId(), orchestrator, seg.webLog));
@@ -265,28 +276,35 @@ public class OrchestrationService {
             computerTools.register(toolkit, () -> target.get().getId(), sink);
         }
         skillTools.register(toolkit, orchestrator, sink);
-        toolkit.registerTool(new TeamTools(emitter, conv, target, orchestrator, team, seg, finished, createdGroupId, handle, executed, delegated));
+        // MCP 服务器工具：调用按服务器弹审批卡；微信轮无人看卡，同浏览器策略直接不挂
+        if (!fromWechat) {
+            java.util.Set<String> usedNames = new java.util.HashSet<>();
+            for (String mcpId : mcpServers.connectedEnabledIds()) {
+                mcpServers.registerInto(toolkit, usedNames, mcpId, sink);
+            }
+        }
+        toolkit.registerTool(new TeamTools(emitter, conv, target, orchestrator, team, seg, finished, createdGroupId, handle, executed, delegated, planConfirm));
         // 定时任务工具：会话跟随协作目标（建群后任务绑定项目群），创建的任务归编排者名下；
         // 微信发起的协作轮不挂（微信用户看不到应用内任务会话，同 ChatStreamService 的处理）
         if (!fromWechat) {
             taskTools.register(toolkit, () -> target.get().getId(), orchestrator::getId,
-                    () -> taskTag != null ? taskTag.taskName() : null);
+                    () -> taskTag != null ? taskTag.taskName() : null, sink);
         }
         // 提问工具：编排者直接问用户（卡片在当前协作会话弹出）；后台轮没人在卡片前，不挂
         if (taskTag == null) {
             askUserTools.register(toolkit, emitter, orchestrator, () -> target.get().getId(), null, null, null);
         }
 
-        // 本轮注入上下文的字符量（系统提示 + 历史）与压缩预算在回合开始时推送，前端输入区常驻指示条随之更新
+        // 本轮注入上下文的 token 估算量（系统提示 + 历史）与压缩预算在回合开始时推送，前端输入区常驻指示随之更新
         String sysPrompt = buildSysPrompt(orchestrator, team, conv.getId(), background, fromWechat,
                 taskTag != null && taskTag.autoBrowser());
-        // 触发判定与指示条同一总量口径：系统提示词 + 拼装输入（unscoped，含署名等拼装文本）
-        // 的真实字符量——raw 正文粗估会少算拼装部分，出现指示条 90% 了后端还没到线的错位
-        long totalChars = sysPrompt.length()
-                + ConversationStreamSupport.contextChars(null, support.singleChatInputUnscoped(conv.getId()));
-        support.compactExplicit(emitter, conv, orchestrator, totalChars);
+        // 触发判定与指示同一口径：系统提示词 + 拼装输入（unscoped，含署名等拼装文本）的 token 估算
+        long totalTokens = ConversationStreamSupport.estimateTokens(sysPrompt)
+                + ConversationStreamSupport.contextTokens(null, support.singleChatInputUnscoped(conv.getId()));
+        support.compactExplicit(emitter, conv, orchestrator, totalTokens);
         List<Msg> roundInput = support.singleChatInput(conv.getId());
-        support.sendContextSize(emitter, conv.getId(), sysPrompt, roundInput);
+        support.sendContextSize(emitter, conv.getId(), sysPrompt, roundInput,
+                ConversationStreamSupport.toolDefsTokens(toolkit));
 
         ReActAgent.Builder builder = ReActAgent.builder()
                 .name(orchestrator.getName())
@@ -329,7 +347,7 @@ public class OrchestrationService {
                             support.closeSegment(emitter, target.get(), orchestrator, seg);
                             String tool = ((ToolCallStartEvent) e).getToolCallName();
                             if (!ConversationStreamSupport.selfReportedTool(tool)) {
-                                support.toolActivity(emitter, target.get(), orchestrator, seg, tool, true, null, null);
+                                support.toolActivity(emitter, target.get(), orchestrator, seg, tool, true, null, null, null);
                             }
                         } else if (e.getType() == AgentEventType.TOOL_RESULT_END) {
                             ToolResultEndEvent endEv = (ToolResultEndEvent) e;
@@ -337,7 +355,8 @@ public class OrchestrationService {
                             if (!ConversationStreamSupport.selfReportedTool(tool)) {
                                 support.toolActivity(emitter, target.get(), orchestrator, seg, tool, false, endEv.getState(),
                                         ConversationStreamSupport.takeToolArgs(endEv.getToolCallId(),
-                                                seg.toolArgs, seg.toolArgBuf));
+                                                seg.toolArgs, seg.toolArgBuf),
+                                        ConversationStreamSupport.takeToolError(endEv.getToolCallId(), seg.toolErrorTexts));
                             }
                         } else if (e.getType() == AgentEventType.TOOL_CALL_DELTA
                                 || e.getType() == AgentEventType.TOOL_CALL_END) {
@@ -346,7 +365,9 @@ public class OrchestrationService {
                     })
                     .blockLast(Duration.ofMinutes(limitsService.load().overallMinutes()));
             support.closeSegment(emitter, target.get(), orchestrator, seg);
-            if (handle.stopRequested.get()) notifyCancelled(emitter, conv, orchestrator, finished);
+            // 终止/超时收尾：段间缓冲（思考、工具/联网/浏览活动）残留则补落一条消息，不让已流出内容消失
+            support.persistResidue(target.get(), orchestrator, seg, handle.taskTag);
+            if (handle.stopRequested.get()) notifyCancelled(emitter, conv, orchestrator, finished, handle.taskTag);
         } catch (UncheckedIOException e) {
             // 客户端断开，SSE 已不可用
             handle.keys.forEach(runs::remove);
@@ -354,11 +375,12 @@ public class OrchestrationService {
         } catch (Exception e) {
             ok = false;
             support.closeSegment(emitter, target.get(), orchestrator, seg);
+            support.persistResidue(target.get(), orchestrator, seg, handle.taskTag);
             boolean timeout = ConversationStreamSupport.isBlockingTimeout(e);
             // 只有 stopRequested 才按用户终止处理：异常链里的 InterruptedException 未必来自用户
             // （框架/传输层超时都可能夹带），凭它判定曾把协作超时误报成「用户终止」
             if (handle.stopRequested.get()) {
-                notifyCancelled(emitter, conv, orchestrator, finished);
+                notifyCancelled(emitter, conv, orchestrator, finished, handle.taskTag);
             } else {
                 String err = timeout ? "编排超时，已中止"
                         : (e.getMessage() == null ? e.toString() : e.getMessage());
@@ -366,7 +388,8 @@ public class OrchestrationService {
                 support.persistError(conv, orchestrator, "「" + orchestrator.getName() + "」编排失败：" + err,
                         timeout ? "协作整体上限 " + limitsService.load().overallMinutes() + " 分钟；"
                                 + ConversationStreamSupport.errorDetail(e)
-                                : ConversationStreamSupport.errorDetail(e));
+                                : ConversationStreamSupport.errorDetail(e),
+                        handle.taskTag);
                 support.send(emitter, "reply_error", Map.of(
                         "agentId", orchestrator.getId(),
                         "error", "编排失败：" + err,
@@ -388,13 +411,15 @@ public class OrchestrationService {
         // 直接掐断在途的模型请求/审批等待：框架 interrupt 只在迭代间生效，长调用会拖住终止
         handle.requestCancel();
         handle.running.forEach(ReActAgent::interrupt);
-        // 卡在审批等待的请求按拒绝唤醒，前端同步关闭卡片；提问卡片的等待一并按终止唤醒
+        // 卡在审批等待的请求按拒绝唤醒，前端同步关闭卡片；提问卡片与计划确认卡的等待一并按终止唤醒
         handle.keys.forEach(key -> {
             approval.cancelAllForConversation(key);
             askUsers.cancelAllForConversation(key);
+            planConfirm.cancelAllForConversation(key);
         });
         appLogs.record(AppLog.TYPE_COORDINATION, conversationId, null,
-                "用户手动终止协作（编排者「" + handle.orchestratorName + "」）");
+                ("team".equals(handle.mode) ? "用户手动终止团队协作" : "用户手动终止任务")
+                        + "（编排者「" + handle.orchestratorName + "」）");
         return true;
     }
 
@@ -405,6 +430,10 @@ public class OrchestrationService {
         ConversationStreamSupport.TaskTag taskTag;
         /** 发起本次协作的编排者名字（多编排者场景下日志区分用） */
         String orchestratorName;
+        /** 协调横幅模式：task=单聊执行任务 / team=团队协作（群聊或已建群），日志文案据此区分 */
+        String mode;
+        /** 计划确认：本轮已获用户批准的计划（会话开启确认时 create_team/delegate 的前置门禁） */
+        final AtomicBoolean planApproved = new AtomicBoolean(false);
         /** 运行中的 ReActAgent（编排者本人 + 正在执行 delegate 的成员） */
         final Set<ReActAgent> running = ConcurrentHashMap.newKeySet();
         /** 该运行注册过的所有会话ID（发起请求的单聊 + 协作中创建的项目群） */
@@ -431,13 +460,15 @@ public class OrchestrationService {
         }
     }
 
-    /** 终止提示：finish 已提交过总结就不补，避免画蛇添足 */
-    private void notifyCancelled(SseEmitter emitter, Conversation conv, Agent orchestrator, AtomicBoolean finished) {
+    /** 终止提示：finish 已提交过总结就不补，避免画蛇添足；单聊是执行任务（文案「任务」），群聊才是「协作」 */
+    private void notifyCancelled(SseEmitter emitter, Conversation conv, Agent orchestrator, AtomicBoolean finished,
+                                 ConversationStreamSupport.TaskTag tag) {
         if (finished.get()) return;
-        support.persistError(conv, orchestrator, "协作已被用户手动终止");
+        String text = "single".equals(conv.getType()) ? "任务已被用户手动终止" : "协作已被用户手动终止";
+        support.persistError(conv, orchestrator, text, null, tag);
         support.send(emitter, "reply_error", Map.of(
                 "agentId", orchestrator.getId(),
-                "error", "协作已被用户手动终止",
+                "error", text,
                 "conversationId", conv.getId()));
     }
 
@@ -465,9 +496,7 @@ public class OrchestrationService {
             Map<String, Object> data = new HashMap<>();
             data.put("agentId", agent.getId());
             data.put("conversationId", conversationId);
-            if ("coordination_start".equals(event)) {
-                data.put("mode", "team");
-            }
+            data.put("mode", "team");
             support.sendCrossConversation(emitter, event, conversationId, data);
         } catch (UncheckedIOException ignored) {
             // 客户端已断开
@@ -499,12 +528,18 @@ public class OrchestrationService {
         }
         sb.append("你是智能体团队的编排者（").append(orchestrator.getName())
                 .append("），职责是理解用户需求，协调团队成员分工完成，并给出最终总结。\n")
-                .append("协作规范：\n")
-                .append("1. 先调用 list_team 了解可委派的成员及其职责和能力。\n")
+                .append("协作规范：\n");
+        Boolean planFlag = conversationService.getEntity(conversationId).getPlanConfirm();
+        if (!background && (planFlag == null || planFlag)) {
+            sb.append("0. 本会话开启了任务计划确认：需要 create_team/delegate 协作推进的多步任务，")
+                    .append("必须先调用 submit_plan 提交执行计划（谁负责什么、什么顺序、产出什么），用户批准后再推进；")
+                    .append("用户取消计划时按其新指示调整后重新提交。直接回答的简单问题、无需协作的任务不需要提交计划。\n");
+        }
+        sb.append("1. 先调用 list_team 了解可委派的成员及其职责和能力。\n")
                 .append("2. 只要本次任务需要委派任何成员参与（哪怕只有 1 个），就必须在第一次 delegate 之前先调用 create_team 创建项目群，之后所有安排和委派都在群里进行——你、参与的成员和用户共同构成协作多方。只有完全不需要任何成员、你独立完成时，才可以不建群。若当前会话已经是群聊（如任务项目群），直接 delegate 即可，无需 create_team。\n")
                 .append("3. 把需求拆解为子任务，用 delegate 依次委派给最合适的成员（按成员能力匹配，涉及生成/绘制图片的任务只能委派给具备图像生成能力的成员）；任务描述要完整明确，包含必要的上下文、要求和期望产出。协作中途发现缺少具备特定能力或职责的成员时，可调用 add_member 把他拉进当前项目群，再委派任务给他。\n")
                 .append("4. 成员的输出会直接展示给用户，委派时的任务卡不会在群里展示（仅记入运行日志）；你要在每次委派前后用简短的自然语言说明把什么任务委派给了谁、为什么这样安排，不要复述成员的完整输出或任务卡原文。某步操作被拒绝（如终端命令未获授权）时，要在群里简短说明情况和你的调整方案，不要默默跳过。\n")
-                .append("5. 单次只委派一个成员，等他的结果返回后再决定下一步（例如先实现再验证）。\n");
+                .append("5. 相互独立的子任务可在同一轮并行委派（一次消息里发多个 delegate，如让 A 调研资料的同时让 B 准备素材），并行能明显缩短总耗时；涉及写文件/执行命令的子任务、或有先后依赖的子任务（例如先实现再验证、后一步要用前一步的产出）必须串行——等前一成员的结果返回后再派下一个。无论并行还是串行，每个 delegate 的任务描述都要完整自包含（成员看不到对话上下文和其他成员的输出），全部成员返回后你汇总结果再推进。\n");
         if (team.isEmpty()) {
             sb.append("6. 当前团队没有其他成员，你自己完成任务后调用 finish 总结。\n");
         } else {
@@ -535,6 +570,11 @@ public class OrchestrationService {
         }
         if (!background) {
             sb.append("\n\n").append(computerTools.promptNote());
+        }
+        // MCP 服务器使用说明（有配置说明的服务器才注入）：让编排者知道各服务器的适用边界，别用错服务器干活
+        String mcpNotes = mcpServers.usageNotes();
+        if (!Str.isBlank(mcpNotes)) {
+            sb.append("\n\n").append(mcpNotes);
         }
         sb.append("\n");
         // 行动纪律同样约束编排者本人：亲自执行的简单请求不许用「我去安排」空承诺收尾
@@ -573,11 +613,14 @@ public class OrchestrationService {
         private final AtomicBoolean executed;
         /** 委派成员证据：协作任务的实际执行以它为准 */
         private final AtomicBoolean delegated;
+        /** 任务计划确认：submit_plan 提交卡片、阻塞等用户决定；门禁状态记在 handle.planApproved */
+        private final com.guyu.agentteam.service.PlanConfirmService planConfirm;
 
         TeamTools(SseEmitter emitter, Conversation originConv, AtomicReference<Conversation> target,
                   Agent orchestrator, List<Agent> team, ConversationStreamSupport.SegState seg,
                   AtomicBoolean finished, AtomicReference<String> createdGroupId, RunHandle handle,
-                  AtomicBoolean executed, AtomicBoolean delegated) {
+                  AtomicBoolean executed, AtomicBoolean delegated,
+                  com.guyu.agentteam.service.PlanConfirmService planConfirm) {
             this.emitter = emitter;
             this.originConv = originConv;
             this.target = target;
@@ -589,6 +632,7 @@ public class OrchestrationService {
             this.handle = handle;
             this.executed = executed;
             this.delegated = delegated;
+            this.planConfirm = planConfirm;
         }
 
         @Tool(name = "list_team", description = "查看当前可委派的团队成员名单及其职责与能力", readOnly = true)
@@ -610,6 +654,54 @@ public class OrchestrationService {
             return sb.toString();
         }
 
+        /**
+         * 计划确认门禁：会话开启确认且非后台轮时，未获批准的计划先拦截协作推进。
+         * 返回 null 表示放行；否则返回给模型的引导文本。
+         */
+        private String planGate(String action) {
+            if (handle.planApproved.get() || handle.taskTag != null) {
+                return null;
+            }
+            Boolean flag = originConv.getPlanConfirm();
+            if (flag != null && !flag) {
+                return null;
+            }
+            return "该会话开启了任务计划确认：请先调用 submit_plan 提交执行计划（谁负责什么、什么顺序、产出什么），"
+                    + "用户批准后再" + action + "。若用户取消了计划，按对话中的新指示调整方案后重新 submit_plan，"
+                    + "不要按被取消的原计划继续。";
+        }
+
+        @Tool(name = "submit_plan", description = "提交执行计划给用户确认（会话开启任务计划确认时，"
+                + "create_team/delegate 的前置步骤）。计划卡片展示给用户：批准后本轮放行，继续推进；"
+                + "取消则等待用户的新指示、调整后重新提交。直接回答无需协作的简单问题不需要本工具；"
+                + "后台触发轮会明确提示无需确认")
+        public String submitPlan(
+                @ToolParam(name = "plan", required = true,
+                        description = "执行计划：谁负责什么、什么顺序、产出什么，逐条列出")
+                String plan) {
+            if (handle.taskTag != null) {
+                return "本轮是定时任务的后台触发，无需计划确认，直接推进即可。";
+            }
+            Boolean flag = originConv.getPlanConfirm();
+            if (flag != null && !flag) {
+                return "该会话未开启任务计划确认，直接推进即可，无需 submit_plan。";
+            }
+            if (handle.planApproved.get()) {
+                return "本轮计划已经批准过，直接继续推进即可，无需重复提交。";
+            }
+            String body = plan == null || plan.isBlank() ? "" : plan.trim();
+            if (body.isEmpty()) {
+                return "提交失败：计划内容不能为空。请列出谁负责什么、什么顺序。";
+            }
+            boolean approved = planConfirm.submit(emitter, orchestrator, originConv.getId(), body);
+            if (approved) {
+                handle.planApproved.set(true);
+                return "用户批准了执行计划，请立即按计划推进（需要协作就 create_team/delegate）。";
+            }
+            return "用户取消了该计划。请等待用户的新指示，或按对话中的新要求调整方案后重新 submit_plan；"
+                    + "不要按被取消的原计划继续。";
+        }
+
         @Tool(name = "create_team", concurrencySafe = false, description =
                 "创建一个项目群，把完成该任务所需的成员拉进群里协作。只要需要委派成员参与（哪怕只有 1 个），"
                         + "必须先创建项目群再开始委派。创建后你的安排和委派的成员输出都会展示在群里，"
@@ -619,6 +711,10 @@ public class OrchestrationService {
                 @ToolParam(name = "members", required = true, description = "要拉入群的成员名称，多个用逗号分隔，必须来自 list_team 名单") String members) {
             if (finished.get()) {
                 return "任务已结束，无需建群";
+            }
+            String gate = planGate("create_team 建群");
+            if (gate != null) {
+                return gate;
             }
             if (!"single".equals(originConv.getType())) {
                 return "当前已在群聊中协作，无需再建群";
@@ -659,6 +755,8 @@ public class OrchestrationService {
             sendCoordinationForGroup(emitter, "coordination_start", orchestrator, dto.id());
             // 发起单聊的横幅从「执行任务」切到「协调团队」：delegate 在单聊被禁，建群是协作唯一入口
             sendCoordination(emitter, "coordination_start", orchestrator, originConv.getId(), "team");
+            // 建群后本次运行升级为团队协作：收尾/终止的日志文案随之切换
+            handle.mode = "team";
             String joined = picked.stream().map(Agent::getName).collect(Collectors.joining("、"));
             return "项目群「" + dto.name() + "」已创建，成员：" + joined
                     + "。后续你的安排和委派成员的输出都会展示在该群里，请继续用 delegate 推进任务；"
@@ -735,6 +833,10 @@ public class OrchestrationService {
             if (finished.get()) {
                 return "任务已结束，不再接受新的委派";
             }
+            String gate = planGate("delegate 委派成员");
+            if (gate != null) {
+                return gate;
+            }
             Agent targetAgent = team.stream()
                     .filter(a -> a.getName().equals(member))
                     .findFirst()
@@ -778,13 +880,20 @@ public class OrchestrationService {
             ConversationStreamSupport.TaskTag tag = handle.taskTag;
             boolean memberBackground = tag != null;
             boolean memberFromWechat = tag != null && tag.taskId() == null;
-            OpRequestSink memberSink = (opType, opTarget, detail) ->
-                    approval.approve(emitter, targetAgent, conv.getId(), opType, opTarget, detail,
+            // 成员审批官条目与工具条目同走这一个缓冲：随轮末 placeholder 一次性落库
+            ConversationStreamSupport.WebActivityLog memberTools = new ConversationStreamSupport.WebActivityLog();
+            OpRequestSink memberSink = (opType, opTarget, detail, reason) ->
+                    approval.approve(emitter, targetAgent, conv.getId(), opType, opTarget, detail, reason,
                             memberBackground, tag != null && tag.autoWrite(), tag != null && tag.autoShell(),
-                            tag != null && tag.autoBrowser());
+                            tag != null && tag.autoBrowser(), memberTools);
             Toolkit memberToolkit = new Toolkit();
+            // 失败结果留痕：幻觉工具名（框架层 "Tool not found"）此前运行日志无记录、活动记录无原因
+            java.util.Map<String, String> memberErrTexts = new java.util.concurrent.ConcurrentHashMap<>();
+            support.wireToolErrorLog(memberToolkit, memberErrTexts, conv.getId(), targetAgent);
             memberToolkit.registerTool(fileTools.toolsFor(conv.getId(), memberSink));
             fileTools.registerShellTool(memberToolkit, conv::getId, memberSink);
+            fileTools.registerDeleteTool(memberToolkit, conv::getId, memberSink);
+            new McpServerTools(mcpServers, memberSink).register(memberToolkit);
             imageTools.register(memberToolkit, targetAgent, support.imageListener(emitter, conv::getId, targetAgent));
             // 成员整轮只有一条消息（placeholder）：联网活动与浏览记录收集到局部 log，落库时一次性附着
             ConversationStreamSupport.WebActivityLog memberWeb = new ConversationStreamSupport.WebActivityLog();
@@ -799,10 +908,16 @@ public class OrchestrationService {
             if (!memberBackground) {
                 computerTools.register(memberToolkit, conv::getId, memberSink);
             }
-            ConversationStreamSupport.WebActivityLog memberTools = new ConversationStreamSupport.WebActivityLog();
             Map<String, Map<String, Object>> memberArgs = new java.util.concurrent.ConcurrentHashMap<>();
             Map<String, StringBuilder> memberArgBuf = new java.util.concurrent.ConcurrentHashMap<>();
             skillTools.register(memberToolkit, targetAgent, memberSink);
+            // MCP 服务器工具：调用按服务器弹审批卡；微信轮无人看卡，同浏览器策略直接不挂
+            if (!memberFromWechat) {
+                java.util.Set<String> usedNames = new java.util.HashSet<>();
+                for (String mcpId : mcpServers.connectedEnabledIds()) {
+                    mcpServers.registerInto(memberToolkit, usedNames, mcpId, memberSink);
+                }
+            }
             // 成员的提问不直达用户：先经编排者代答（独立轻量调用），编排者也判断不了再升级弹用户卡片；
             // 后台轮（定时任务/微信）没人在卡片前，不挂
             if (!memberBackground) {
@@ -822,6 +937,11 @@ public class OrchestrationService {
             String memberSysPrompt = Str.isBlank(targetAgent.getSystemPrompt())
                     ? memberNote
                     : targetAgent.getSystemPrompt().trim() + "\n\n" + memberNote;
+            // MCP 服务器使用说明（有配置说明的服务器才注入）：成员同样要知道各服务器的适用边界
+            String memberMcpNotes = mcpServers.usageNotes();
+            if (!Str.isBlank(memberMcpNotes)) {
+                memberSysPrompt += "\n\n" + memberMcpNotes;
+            }
             memberSysPrompt += "\n\n" + support.ACTION_DISCIPLINE;
             // 委派成员是单占位消息回合、不支持分段：只注入字数引导，不带分隔符教学（切不动会原样漏进正文）
             String memberLengthHint = ConversationStreamSupport.replyLengthHint(targetAgent, false);
@@ -849,7 +969,8 @@ public class OrchestrationService {
             handle.running.add(memberAgent);
             // 委派成员的输入是单条任务指令：注入量同样在回合开始时推送
             UserMessage taskInput = new UserMessage(task);
-            support.sendContextSize(emitter, conv.getId(), memberSysPrompt, List.of(taskInput));
+            support.sendContextSize(emitter, conv.getId(), memberSysPrompt, List.of(taskInput),
+                    ConversationStreamSupport.toolDefsTokens(memberToolkit));
             try {
                 memberAgent.streamEvents(taskInput)
                         .takeUntilOther(handle.cancelSignal())
@@ -872,7 +993,7 @@ public class OrchestrationService {
                             } else if (ev.getType() == AgentEventType.TOOL_CALL_START) {
                                 String tool = ((ToolCallStartEvent) ev).getToolCallName();
                                 if (!ConversationStreamSupport.selfReportedTool(tool)) {
-                                    support.toolActivity(emitter, conv.getId(), targetAgent, memberTools, tool, true, null, null);
+                                    support.toolActivity(emitter, conv.getId(), targetAgent, memberTools, tool, true, null, null, null);
                                 }
                             } else if (ev.getType() == AgentEventType.TOOL_RESULT_END) {
                                 ToolResultEndEvent end = (ToolResultEndEvent) ev;
@@ -880,7 +1001,8 @@ public class OrchestrationService {
                                 if (!ConversationStreamSupport.selfReportedTool(tool)) {
                                     support.toolActivity(emitter, conv.getId(), targetAgent, memberTools, tool, false, end.getState(),
                                             ConversationStreamSupport.takeToolArgs(end.getToolCallId(),
-                                                    memberArgs, memberArgBuf));
+                                                    memberArgs, memberArgBuf),
+                                            ConversationStreamSupport.takeToolError(end.getToolCallId(), memberErrTexts));
                                 }
                             } else if (ev.getType() == AgentEventType.TOOL_CALL_DELTA
                                     || ev.getType() == AgentEventType.TOOL_CALL_END) {

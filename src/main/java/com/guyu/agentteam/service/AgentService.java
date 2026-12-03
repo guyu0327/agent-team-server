@@ -122,7 +122,7 @@ public class AgentService {
         if (req.imagePresetId() != null && !req.imagePresetId().isBlank()) {
             ModelPreset image = presets.findById(req.imagePresetId())
                     .orElseThrow(() -> ApiException.badRequest("图像预设不存在"));
-            if (ModelPresetService.PROTOCOL_CHAT.equals(image.getProtocol())) {
+            if (ModelPresetService.isChatProtocol(image.getProtocol())) {
                 throw ApiException.badRequest("图像预设必须是文生图类型，不能选择对话预设");
             }
         }

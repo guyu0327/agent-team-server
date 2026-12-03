@@ -491,7 +491,7 @@ public class WechatChannelService {
         }
     }
 
-    /** 媒体落盘到主工作区「微信接收」子目录（沙箱内，文件工具与 view_image 可直接访问），返回消息附件 */
+    /** 媒体落盘到主工作区「微信接收」目录（与 files/ 同级，便于用户直接查看清理；沙箱内，文件工具与 view_image 可直接访问），返回消息附件 */
     private ConversationFileGrant saveMedia(Conversation conv, WeixinApiClient.InboundMedia media) throws Exception {
         byte[] data = downloader.fetch(media);
         Path dir = Paths.get(fileTools.primaryRoot(), "微信接收");

@@ -1,0 +1,1 @@
+ALTER TABLE conversations ADD COLUMN review_enabled INTEGER NOT NULL DEFAULT 0;

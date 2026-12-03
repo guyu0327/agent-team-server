@@ -30,12 +30,14 @@ public class BrowserTools {
     /** browser_open 被拒绝时返回给模型的工具结果 */
     private static final String DENIED =
             "【未获批准】用户没有允许打开这个网页，页面未打开。请尊重用户的决定，"
-                    + "不要重复请求打开同一地址；如确有需要，请在回复中说明该网页的用途，等用户同意后再试。";
+                    + "不要原样重复请求；调整方案后确有必要时可在回复中说明用途，再次发起审批。";
 
     private final BrowserService browser;
+    private final com.guyu.agentteam.service.AppLogService appLog;
 
-    public BrowserTools(BrowserService browser) {
+    public BrowserTools(BrowserService browser, com.guyu.agentteam.service.AppLogService appLog) {
         this.browser = browser;
+        this.appLog = appLog;
     }
 
     /**
@@ -100,7 +102,7 @@ public class BrowserTools {
     /** 独立会话一套工具实例：conversationId 供 BrowserService 隔离浏览器上下文 */
     public void register(Toolkit toolkit, Supplier<String> conversationId, OpRequestSink sink,
                          WebTools.WebActivityListener listener) {
-        toolkit.registerTool(new BrowserTool(browser, conversationId, sink, listener));
+        toolkit.registerTool(new BrowserTool(browser, conversationId, sink, listener, appLog));
     }
 
     public static class BrowserTool {
@@ -109,13 +111,15 @@ public class BrowserTools {
         private final Supplier<String> conversationId;
         private final OpRequestSink sink;
         private final WebTools.WebActivityListener listener;
+        private final com.guyu.agentteam.service.AppLogService appLog;
 
         BrowserTool(BrowserService browser, Supplier<String> conversationId, OpRequestSink sink,
-                    WebTools.WebActivityListener listener) {
+                    WebTools.WebActivityListener listener, com.guyu.agentteam.service.AppLogService appLog) {
             this.browser = browser;
             this.conversationId = conversationId;
             this.sink = sink;
             this.listener = listener;
+            this.appLog = appLog;
         }
 
         private void report(Map<String, Object> activity) {
@@ -142,7 +146,12 @@ public class BrowserTools {
                 + "forms or JS rendering; prefer the lighter fetch_webpage for plain reading.")
         public String browserOpen(
                 @ToolParam(name = "url", description = "Full http(s) URL, e.g. https://example.com")
-                String url) {
+                String url,
+                @ToolParam(name = "reason", required = false,
+                        description = "One-sentence reason for the approval card: why open this page and what "
+                                + "you need from it. ALWAYS provide it — approvals without a reason are usually "
+                                + "rejected by the user")
+                String reason) {
             String tool = "browser_open";
             String target = url == null ? "" : url.trim();
             Map<String, Object> start = new LinkedHashMap<>();
@@ -150,7 +159,7 @@ public class BrowserTools {
             start.put("phase", "start");
             start.put("url", target);
             report(start);
-            if (!sink.request(OperationGrant.OP_BROWSER, target, null)) {
+            if (!sink.request(OperationGrant.OP_BROWSER, target, null, reason)) {
                 Map<String, Object> end = end(tool);
                 end.put("url", target);
                 end.put("ok", false);
@@ -388,6 +397,12 @@ public class BrowserTools {
                 end.put("ok", false);
                 end.put("error", ellipsis(reason, 200));
                 report(end);
+                try {
+                    appLog.record("error", conversationId.get(), null,
+                            "browser_screenshot 失败：" + ToolResultText.truncate(reason, 2000));
+                } catch (Exception ignored) {
+                    // 日志失败不影响工具结果返回
+                }
                 return ToolResultBlock.error("截图失败：" + reason);
             }
         }
@@ -511,7 +526,7 @@ public class BrowserTools {
                     + "\n当前页面结构（可交互元素带 [ref=…] 编号，用于后续操作）：\n" + info.snapshot();
         }
 
-        /** 操作失败给模型的可读提示：ref 失效是高频原因，引导重建快照认知 */
+        /** 操作失败给模型的可读提示：ref 失效是高频原因，引导重建快照认知；完整原因落运行日志 */
         private String fail(String tool, String target, String reason) {
             Map<String, Object> end = end(tool);
             if (target != null) {
@@ -520,10 +535,26 @@ public class BrowserTools {
             end.put("ok", false);
             end.put("error", ellipsis(reason, 200));
             report(end);
+            try {
+                appLog.record("error", conversationId.get(), null,
+                        tool + " 失败：" + ToolResultText.truncate(reason, 2000));
+            } catch (Exception ignored) {
+                // 日志失败不影响工具结果返回
+            }
             if (reason != null && (reason.contains("Timeout") || reason.contains("waiting for locator"))) {
                 return reason + "。常见原因是页面已跳转、元素已变化或页面卡住：不要原样反复重试，"
                         + "可先用 browser_refresh 刷新页面再试（旧元素编号会失效），"
                         + "或重新 browser_open / 调用 browser_screenshot 确认当前状态。";
+            }
+            if ("browser_open".equals(tool)) {
+                return ToolResultText.fail(reason,
+                        "确认网址拼写与网络可达性",
+                        "登录页/内网页点可能无法访问，纯阅读场景可改用 fetch_webpage 抓正文");
+            }
+            if ("browser_click".equals(tool) || "browser_type".equals(tool) || "browser_select".equals(tool)) {
+                return ToolResultText.fail(reason,
+                        "编号可能已失效：重新调用 browser_snapshot（或 browser_current）获取最新编号后再操作",
+                        "不要拿旧编号原样反复重试");
             }
             return reason;
         }

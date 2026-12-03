@@ -6,14 +6,18 @@ import com.guyu.agentteam.dto.AddMembersRequest;
 import com.guyu.agentteam.dto.AskAnswerRequest;
 import com.guyu.agentteam.dto.ConversationDto;
 import com.guyu.agentteam.dto.FileGrantDto;
+import com.guyu.agentteam.dto.ForkRequest;
 import com.guyu.agentteam.dto.HostRequest;
 import com.guyu.agentteam.dto.OpGrantDto;
 import com.guyu.agentteam.dto.GroupChatRequest;
 import com.guyu.agentteam.dto.MessageDto;
+import com.guyu.agentteam.dto.PlanAnswerRequest;
+import com.guyu.agentteam.dto.PlanConfirmRequest;
 import com.guyu.agentteam.dto.MessagePageDto;
 import com.guyu.agentteam.dto.ModeRequest;
 import com.guyu.agentteam.dto.NameRequest;
 import com.guyu.agentteam.dto.PinRequest;
+import com.guyu.agentteam.dto.ReviewEnabledRequest;
 import com.guyu.agentteam.dto.SendRequest;
 import com.guyu.agentteam.dto.OpGrantRequest;
 import com.guyu.agentteam.dto.SingleChatRequest;
@@ -57,11 +61,15 @@ public class ConversationController {
     private final OpApprovalService opApproval;
     private final AskUserService askUsers;
     private final ConversationStreamSupport streamSupport;
+    private final com.guyu.agentteam.service.RoundStatsService roundStatsService;
+    private final com.guyu.agentteam.service.PlanConfirmService planConfirm;
 
     public ConversationController(ConversationService conversationService, MessageService messageService,
                                   ChatStreamService chatStreamService, OrchestrationService orchestrationService,
                                   FileGrantService fileGrantService, OpApprovalService opApproval,
-                                  AskUserService askUsers, ConversationStreamSupport streamSupport) {
+                                  AskUserService askUsers, ConversationStreamSupport streamSupport,
+                                  com.guyu.agentteam.service.RoundStatsService roundStatsService,
+                                  com.guyu.agentteam.service.PlanConfirmService planConfirm) {
         this.conversationService = conversationService;
         this.messageService = messageService;
         this.chatStreamService = chatStreamService;
@@ -70,6 +78,45 @@ public class ConversationController {
         this.opApproval = opApproval;
         this.askUsers = askUsers;
         this.streamSupport = streamSupport;
+        this.roundStatsService = roundStatsService;
+        this.planConfirm = planConfirm;
+    }
+
+    /** 会话的回合统计（历史详情按 lastMessageId 挂到对应轮次末尾显示） */
+    @GetMapping("/{id}/round-stats")
+    public List<com.guyu.agentteam.entity.RoundStats> roundStats(@PathVariable String id) {
+        return roundStatsService.byConversation(id);
+    }
+
+    /** 任务计划确认开关（开启时编排协作 create_team/delegate 前需提交计划经用户批准） */
+    @PutMapping("/{id}/plan-confirm")
+    public ConversationDto setPlanConfirm(@PathVariable String id, @RequestBody PlanConfirmRequest req) {
+        return conversationService.setPlanConfirm(id, req.enabled());
+    }
+
+    /** 智能审批开关读取（工具授权弹层顶部开关）：开启时未经会话授权的受控操作申请先由审批官裁决 */
+    @GetMapping("/{id}/review")
+    public Map<String, Object> getReview(@PathVariable String id) {
+        return Map.of("enabled", conversationService.reviewEnabled(id));
+    }
+
+    /** 智能审批开关设置：开启后未授权操作的申请由审批官自动裁决，合理放行、不合理拒绝、拿不准才弹卡 */
+    @PutMapping("/{id}/review")
+    public Map<String, Object> setReview(@PathVariable String id, @RequestBody ReviewEnabledRequest req) {
+        return conversationService.setReviewEnabled(id, req.enabled());
+    }
+
+    /** 会话分叉：复制截至指定消息（含）的全部内容为全新活跃会话；uptoMessageId 缺省 = 整卷分叉 */
+    @PostMapping("/{id}/fork")
+    public ConversationDto fork(@PathVariable String id, @RequestBody ForkRequest req) {
+        return conversationService.fork(id, req == null ? null : req.uptoMessageId());
+    }
+
+    /** 计划卡决定：approve 批准 / cancel 取消 */
+    @PostMapping("/plan-answer")
+    public Map<String, Object> answerPlan(@RequestBody PlanAnswerRequest req) {
+        boolean found = planConfirm.answer(req.requestId(), req.decision());
+        return Map.of("answered", found);
     }
 
     @GetMapping
@@ -225,7 +272,8 @@ public class ConversationController {
         if (!grants.isEmpty()) {
             fileGrantService.registerAll(grants);
         }
-        Message userMsg = messageService.createUserMessage(conv, hasContent ? req.content().trim() : "", grants);
+        Message userMsg = messageService.createUserMessage(conv, hasContent ? req.content().trim() : "", grants,
+                null, null, null, req == null ? null : req.quote());
         SseEmitter emitter = new SseEmitter(0L);
         boolean started = chatStreamService.stream(emitter, conv, userMsg);
         boolean interjected = false;

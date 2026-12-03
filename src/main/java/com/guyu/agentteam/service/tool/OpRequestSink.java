@@ -7,6 +7,9 @@ package com.guyu.agentteam.service.tool;
 @FunctionalInterface
 public interface OpRequestSink {
 
-    /** 返回 true 表示用户已批准（允许一次/本会话允许），false 表示拒绝或超时未响应 */
-    boolean request(String opType, String target, String detail);
+    /**
+     * 返回 true 表示用户已批准（允许一次/本会话允许），false 表示拒绝或超时未响应。
+     * reason 为模型随调用附带的申请理由（一句话目的），展示在审批卡与运行日志里，可为 null。
+     */
+    boolean request(String opType, String target, String detail, String reason);
 }

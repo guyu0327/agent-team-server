@@ -64,7 +64,7 @@ public class AgentAutoFillService {
         }
         ModelPreset preset = presets.findById(req.presetId().trim())
                 .orElseThrow(() -> ApiException.badRequest("模型预设不存在"));
-        if (!ModelPresetService.PROTOCOL_CHAT.equals(preset.getProtocol())) {
+        if (!ModelPresetService.isChatProtocol(preset.getProtocol())) {
             throw ApiException.badRequest("生成需要对话类模型，请选择对话预设");
         }
         String userText = "我想要的智能体：" + req.prompt().trim();

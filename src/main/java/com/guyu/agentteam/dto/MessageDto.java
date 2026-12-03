@@ -11,7 +11,7 @@ public record MessageDto(String id, String conversationId, String senderType, St
                          String content, List<Json.Attachment> attachments, String type,
                          Long timestamp, String taskId, String taskName, List<Map<String, Object>> webActivity,
                          List<Map<String, Object>> browseActivity, List<Map<String, Object>> toolActivity,
-                         String thinking) {
+                         String thinking, Json.Quote quote) {
 
     public static MessageDto from(Message m) {
         return new MessageDto(m.getId(), m.getConversationId(), m.getSenderType(), m.getSenderId(),
@@ -19,6 +19,6 @@ public record MessageDto(String id, String conversationId, String senderType, St
                 m.getContent(), Json.readAttachments(m.getAttachments()), m.getType(),
                 m.getCreatedAt(), m.getTaskId(), m.getTaskName(), Json.readWebActivity(m.getWebActivity()),
                 Json.readBrowseActivity(m.getBrowseActivity()), Json.readToolActivity(m.getToolActivity()),
-                m.getThinking());
+                m.getThinking(), Json.readQuote(m.getQuote()));
     }
 }

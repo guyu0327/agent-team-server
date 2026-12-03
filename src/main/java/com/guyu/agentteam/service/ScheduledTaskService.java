@@ -257,6 +257,13 @@ public class ScheduledTaskService {
         return resolved;
     }
 
+    /** 按 id 取任务详情（审批卡展示现状用），不存在报 404 */
+    public TaskDto get(String taskId) {
+        ScheduledTask t = tasks.findById(taskId)
+                .orElseThrow(() -> ApiException.notFound("定时任务不存在"));
+        return TaskDto.from(t);
+    }
+
     @Transactional
     public TaskDto update(String taskId, TaskUpsertRequest req) {
         ScheduledTask t = tasks.findById(taskId)

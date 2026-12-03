@@ -27,14 +27,23 @@ import java.util.List;
 @Service
 public class ModelPresetService {
 
-    /** 协议类型常量：对话（OpenAI 兼容）/ DashScope / OpenAI Images / 硅基流动 文生图 */
+    /** 协议类型常量：对话（OpenAI 兼容 / Anthropic / Gemini）/ DashScope / OpenAI Images / 硅基流动 文生图 */
     public static final String PROTOCOL_CHAT = "openai-chat";
+    public static final String PROTOCOL_ANTHROPIC_CHAT = "anthropic-chat";
+    public static final String PROTOCOL_GEMINI_CHAT = "gemini-chat";
     public static final String PROTOCOL_DASHSCOPE_IMAGE = "dashscope-image";
     public static final String PROTOCOL_OPENAI_IMAGE = "openai-image";
     public static final String PROTOCOL_SILICONFLOW_IMAGE = "siliconflow-image";
 
     public static final List<String> SUPPORTED_PROTOCOLS =
-            List.of(PROTOCOL_CHAT, PROTOCOL_DASHSCOPE_IMAGE, PROTOCOL_OPENAI_IMAGE, PROTOCOL_SILICONFLOW_IMAGE);
+            List.of(PROTOCOL_CHAT, PROTOCOL_ANTHROPIC_CHAT, PROTOCOL_GEMINI_CHAT,
+                    PROTOCOL_DASHSCOPE_IMAGE, PROTOCOL_OPENAI_IMAGE, PROTOCOL_SILICONFLOW_IMAGE);
+
+    /** 是否对话类协议（三种对话格式通用；文生图协议返回 false） */
+    public static boolean isChatProtocol(String protocol) {
+        return PROTOCOL_CHAT.equals(protocol) || PROTOCOL_ANTHROPIC_CHAT.equals(protocol)
+                || PROTOCOL_GEMINI_CHAT.equals(protocol);
+    }
 
     /** reasoning_effort 合法取值（OpenAI 规范）；空串表示不发送该参数 */
     public static final List<String> SUPPORTED_REASONING_EFFORTS = List.of("low", "medium", "high");
@@ -105,7 +114,7 @@ public class ModelPresetService {
             throw ApiException.badRequest("请先填写 API 地址");
         }
         String protocol = Str.isBlank(req.protocol()) ? PROTOCOL_CHAT : req.protocol().trim();
-        if (!PROTOCOL_CHAT.equals(protocol)) {
+        if (!isChatProtocol(protocol)) {
             throw ApiException.badRequest("该预设类型暂不支持测试连接");
         }
         String apiKey = req.apiKey() == null ? "" : req.apiKey().trim();
@@ -118,7 +127,7 @@ public class ModelPresetService {
         String effort = normalizeEffort(req.reasoningEffort());
         ModelPreset probe = new ModelPreset();
         probe.setName(req.name().trim());
-        probe.setProtocol(PROTOCOL_CHAT);
+        probe.setProtocol(protocol);
         probe.setBaseUrl(req.baseUrl().trim());
         probe.setApiKey(apiKey);
         probe.setReasoningEffort(effort);
@@ -155,7 +164,7 @@ public class ModelPresetService {
         if (req == null || req.agentIds() == null || req.agentIds().isEmpty()) {
             throw ApiException.badRequest("请选择要应用的智能体");
         }
-        boolean chat = PROTOCOL_CHAT.equals(p.getProtocol());
+        boolean chat = isChatProtocol(p.getProtocol());
         List<Agent> targets = req.agentIds().stream()
                 .map(id -> id == null ? "" : id.trim())
                 .filter(id -> !id.isEmpty())

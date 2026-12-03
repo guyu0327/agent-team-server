@@ -18,6 +18,12 @@ public interface MessageRepository extends JpaRepository<Message, String> {
 
     List<Message> findByConversationIdOrderByCreatedAtDesc(String conversationId, Pageable pageable);
 
+    /** 任务线程总览用：只取带任务归属的消息（无主的历史遗留/漏标消息不在任务页展示） */
+    List<Message> findByConversationIdAndTaskIdIsNotNullOrderByCreatedAtDesc(String conversationId, Pageable pageable);
+
+    List<Message> findByConversationIdAndTaskIdIsNotNullAndCreatedAtLessThanOrderByCreatedAtDesc(
+            String conversationId, Long before, Pageable pageable);
+
     List<Message> findByConversationIdAndTaskIdOrderByCreatedAtDesc(String conversationId, String taskId, Pageable pageable);
 
     List<Message> findByConversationIdAndTaskIdAndCreatedAtLessThanOrderByCreatedAtDesc(
@@ -29,6 +35,9 @@ public interface MessageRepository extends JpaRepository<Message, String> {
 
     /** 最近一条指定类型的消息（如 system 切换标注），无则 empty */
     Optional<Message> findFirstByConversationIdAndTypeOrderByCreatedAtDesc(String conversationId, String type);
+
+    /** 本会话最新一条消息（回合统计挂 lastMessageId 用） */
+    Optional<Message> findTopByConversationIdOrderByCreatedAtDescIdDesc(String conversationId);
 
     boolean existsByConversationId(String conversationId);
 

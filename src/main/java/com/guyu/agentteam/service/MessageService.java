@@ -2,6 +2,7 @@ package com.guyu.agentteam.service;
 
 import com.guyu.agentteam.common.Ids;
 import com.guyu.agentteam.common.Json;
+
 import com.guyu.agentteam.entity.Conversation;
 import com.guyu.agentteam.entity.ConversationFileGrant;
 import com.guyu.agentteam.entity.Message;
@@ -45,6 +46,13 @@ public class MessageService {
     @Transactional
     public Message createUserMessage(Conversation conv, String content, List<ConversationFileGrant> grants,
                                      String senderId, String senderName, String senderRole) {
+        return createUserMessage(conv, content, grants, senderId, senderName, senderRole, null);
+    }
+
+    /** quote 为被引用消息快照（桌面端主聊天引用功能），仅本地用户消息携带 */
+    @Transactional
+    public Message createUserMessage(Conversation conv, String content, List<ConversationFileGrant> grants,
+                                     String senderId, String senderName, String senderRole, Json.Quote quote) {
         long now = System.currentTimeMillis();
         Message m = new Message();
         m.setId(Ids.next());
@@ -54,6 +62,9 @@ public class MessageService {
         m.setSenderName(senderName == null || senderName.isBlank() ? null : senderName);
         m.setSenderRole(senderRole == null || senderRole.isBlank() ? null : senderRole);
         m.setContent(content);
+        if (quote != null && notBlank(quote.senderType()) && notBlank(quote.content())) {
+            m.setQuote(Json.writeQuote(quote));
+        }
         if (grants != null && !grants.isEmpty()) {
             m.setAttachments(Json.writeAttachments(grants.stream()
                     .map(g -> new Json.Attachment(g.getPath(), g.getType(), g.getName()))
@@ -73,5 +84,9 @@ public class MessageService {
         conv.setUpdatedAt(now);
         conversations.save(conv);
         return m;
+    }
+
+    private static boolean notBlank(String s) {
+        return s != null && !s.isBlank();
     }
 }

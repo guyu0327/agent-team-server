@@ -17,6 +17,10 @@ public final class Json {
         }
     }
 
+    /** 消息引用快照：发送时前端解析好发送者显示名随消息提交，之后改名/删除不影响历史展示 */
+    public record Quote(String senderType, String senderName, String content) {
+    }
+
     private static final TypeReference<List<Attachment>> ATTACHMENT_LIST = new TypeReference<>() {
     };
 
@@ -86,6 +90,22 @@ public final class Json {
         if (json == null || json.isBlank()) return null;
         try {
             return MAPPER.readValue(json, MAP_LIST);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    public static String writeQuote(Quote quote) {
+        return MAPPER.writeValueAsString(quote);
+    }
+
+    /** 解析引用快照 JSON（Message.quote）；空值或格式非法返回 null（无引用的消息不进注入与展示） */
+    public static Quote readQuote(String json) {
+        if (json == null || json.isBlank()) return null;
+        try {
+            Quote q = MAPPER.readValue(json, Quote.class);
+            return q == null || (q.content() == null || q.content().isBlank())
+                    && (q.senderName() == null || q.senderName().isBlank()) ? null : q;
         } catch (Exception e) {
             return null;
         }

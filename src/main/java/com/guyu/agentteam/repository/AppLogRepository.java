@@ -30,4 +30,13 @@ public interface AppLogRepository extends JpaRepository<AppLog, String> {
     @Modifying
     @Query("delete from AppLog l where l.createdAt < :before")
     int deleteByCreatedAtBefore(@Param("before") long before);
+
+    @Modifying
+    @Query("delete from AppLog l where l.type in :types and l.createdAt < :before")
+    int deleteByTypesBefore(@Param("types") List<String> types, @Param("before") long before);
+
+    // 手动清理前的预估统计（与 delete 同口径，只数不删）
+    long countByCreatedAtBefore(long before);
+
+    long countByTypeInAndCreatedAtBefore(List<String> types, long before);
 }
