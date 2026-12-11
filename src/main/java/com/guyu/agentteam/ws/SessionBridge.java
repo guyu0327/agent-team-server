@@ -1,8 +1,10 @@
 package com.guyu.agentteam.ws;
 
+import com.guyu.agentteam.service.OutboundProxyService;
 import com.guyu.agentteam.common.Json;
 import com.guyu.agentteam.dto.XfyunAsrConfigDto;
 import com.guyu.agentteam.service.AsrStreamService;
+import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.WebSocket;
 import java.nio.charset.StandardCharsets;
@@ -34,6 +36,8 @@ class SessionBridge {
     private static final int FRAME_BYTES = 1280;
     private static final long PACING_MS = 40;
     private static final long MAX_SECONDS = 60;
+    /** 发出结束帧后的兜底窗口：上游不回终帧也不断连时强制收尾，前端才收得到 end */
+    private static final long FINISH_GRACE_SECONDS = 5;
     /** 队列上限 ≈ 1.3s 音频；满则丢最旧，保延迟不保完整 */
     private static final int QUEUE_LIMIT = 32;
 
@@ -41,7 +45,9 @@ class SessionBridge {
 
     private final WebSocketSession client;
     private final AsrStreamService streamService;
-    private final HttpClient httpClient = HttpClient.newHttpClient();
+    private final HttpClient httpClient = HttpClient.newBuilder()
+            .proxy(OutboundProxyService.selector())
+            .build();
     private final BlockingQueue<byte[]> queue = new LinkedBlockingQueue<>(QUEUE_LIMIT);
     private final AtomicBoolean done = new AtomicBoolean();
     private final AtomicBoolean finishing = new AtomicBoolean();
@@ -51,6 +57,7 @@ class SessionBridge {
     private ScheduledExecutorService scheduler;
     private ScheduledFuture<?> pacer;
     private ScheduledFuture<?> maxTimer;
+    private ScheduledFuture<?> finishGuard;
     private volatile WebSocket upstream;
     /** 讯飞侧要求按序发送，用链式 future 串行化 sendText */
     private volatile CompletableFuture<WebSocket> sendChain;
@@ -74,7 +81,16 @@ class SessionBridge {
                         .buildAsync(url, new UpstreamListener()))
                 .whenComplete((ws, err) -> {
                     if (err != null) {
-                        clientError("无法连接转写服务：" + rootMessage(err));
+                        // 带上握手失败的响应体（讯飞 401/403 的 message 会写明具体原因：
+                        // apikey 不存在 / 时钟偏移 / IP 不允许等），只看状态码无法定位
+                        Throwable cause = err.getCause() != null ? err.getCause() : err;
+                        String detail = "";
+                        if (cause instanceof java.net.http.WebSocketHandshakeException h) {
+                            Object body = h.getResponse().body();
+                            detail = " HTTP " + h.getResponse().statusCode()
+                                    + (body == null || String.valueOf(body).isBlank() ? "" : " " + body);
+                        }
+                        clientError("无法连接转写服务：" + rootMessage(err) + detail);
                         return;
                     }
                     if (done.get()) {
@@ -114,6 +130,11 @@ class SessionBridge {
             while (!queue.offer(sentinel)) {
                 queue.poll();
             }
+            // 兜底：若上游对结束帧既不回终帧也不断连（网络半开/服务异常），
+            // 正常收尾路径全部失效——超时强制 shutdown，前端至少能收到 end
+            if (scheduler != null) {
+                finishGuard = scheduler.schedule(this::shutdown, FINISH_GRACE_SECONDS, TimeUnit.SECONDS);
+            }
         }
     }
 
@@ -126,6 +147,9 @@ class SessionBridge {
         }
         if (maxTimer != null) {
             maxTimer.cancel(false);
+        }
+        if (finishGuard != null) {
+            finishGuard.cancel(false);
         }
         if (scheduler != null) {
             scheduler.shutdownNow();

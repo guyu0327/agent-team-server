@@ -3,6 +3,7 @@ package com.guyu.agentteam.service.tool;
 import com.guyu.agentteam.common.Images;
 import com.guyu.agentteam.common.Json;
 import com.guyu.agentteam.entity.ModelPreset;
+import com.guyu.agentteam.service.OutboundProxyService;
 import tools.jackson.databind.ObjectMapper;
 
 import java.net.URI;
@@ -15,8 +16,10 @@ import java.time.Duration;
 abstract class AbstractImageAdapter implements ImageGenAdapter {
 
     protected static final ObjectMapper MAPPER = Json.mapper();
+    /** 出站自动跟随系统代理（海外生图供应商需要；国内供应商经代理规则分流不受影响） */
     protected static final HttpClient CLIENT = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
+            .proxy(OutboundProxyService.selector())
             .build();
     protected static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(120);
 

@@ -14,6 +14,7 @@ import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Base64;
+import java.util.Locale;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import org.springframework.stereotype.Service;
@@ -99,7 +100,11 @@ public class AsrStreamService {
     /** 每次连接即时生成鉴权 URL；date 与讯飞服务器差需在 300s 内，本机时钟漂移过大时对端返回 401 */
     public URI buildWsUrl(XfyunAsrConfigDto cfg) {
         try {
-            String date = ZonedDateTime.now(ZoneOffset.UTC).format(DateTimeFormatter.RFC_1123_DATE_TIME);
+            // RFC1123 要求「日」两位（04 Dec）；Java 的 RFC_1123_DATE_TIME 输出单数字日（4 Dec），
+            // 讯飞的日期解析器拒绝无前导零的日——每月 1-9 日握手一律被拒（403「a valid date or
+            // x-date header is required」），10 日之后又自愈，呈「时好时坏」假象。改用严格格式手动构造
+            String date = ZonedDateTime.now(ZoneOffset.UTC)
+                    .format(DateTimeFormatter.ofPattern("EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.ROOT));
             String origin = "host: " + WS_HOST + "\ndate: " + date + "\nGET " + WS_PATH + " HTTP/1.1";
             Mac mac = Mac.getInstance("HmacSHA256");
             mac.init(new SecretKeySpec(cfg.apiSecret().getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
@@ -109,13 +114,25 @@ public class AsrStreamService {
                     + signature + "\"";
             String authorization = Base64.getEncoder()
                     .encodeToString(authorizationOrigin.getBytes(StandardCharsets.UTF_8));
-            String query = "authorization=" + URLEncoder.encode(authorization, StandardCharsets.UTF_8)
-                    + "&date=" + URLEncoder.encode(date, StandardCharsets.UTF_8)
-                    + "&host=" + URLEncoder.encode(WS_HOST, StandardCharsets.UTF_8);
+            String query = "authorization=" + urlEncode(authorization)
+                    + "&date=" + urlEncode(date)
+                    + "&host=" + urlEncode(WS_HOST);
             return new URI("wss://" + WS_HOST + WS_PATH + "?" + query);
         } catch (Exception e) {
             throw ApiException.badRequest("生成转写连接失败：" + e.getMessage());
         }
+    }
+
+    /**
+     * 标准 URL 编码（空格 → %20），且保留 "/" 字面：authorization 的 base64 含 "/"，URLEncoder
+     * 会把它编成 %2F——讯飞网关的路径规则对 %2F 敏感，实测握手被拒（403「a valid date or
+     * x-date header is required」，同款请求保留 "/" 字面则成功）。URLEncoder 输出中剩余的
+     * "+" 一定源自空格，替换安全——base64 字面 "+" 已被它编码为 %2B，不受影响。
+     */
+    private static String urlEncode(String s) {
+        return URLEncoder.encode(s, StandardCharsets.UTF_8)
+                .replace("+", "%20")
+                .replace("%2F", "/");
     }
 
 

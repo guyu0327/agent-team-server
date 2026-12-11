@@ -59,4 +59,12 @@ public final class ToolResultText {
         }
         return s.length() > max ? s.substring(0, max) + "…（已截断）" : s;
     }
+
+    /** 通用省略截断（null→空串，超长补 "…"）：与 truncate 的「已截断」标记语义不同，按调用方场景选用 */
+    public static String ellipsis(String s, int max) {
+        if (s == null) {
+            return "";
+        }
+        return s.length() > max ? s.substring(0, max) + "…" : s;
+    }
 }

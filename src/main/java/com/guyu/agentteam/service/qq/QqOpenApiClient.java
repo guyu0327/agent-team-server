@@ -1,5 +1,6 @@
 package com.guyu.agentteam.service.qq;
 
+import com.guyu.agentteam.service.OutboundProxyService;
 import com.guyu.agentteam.common.ApiException;
 import com.guyu.agentteam.common.Json;
 import com.guyu.agentteam.common.Str;
@@ -45,6 +46,7 @@ public class QqOpenApiClient {
 
     private final HttpClient http = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
+            .proxy(OutboundProxyService.selector())
             .build();
 
     private final Object tokenLock = new Object();

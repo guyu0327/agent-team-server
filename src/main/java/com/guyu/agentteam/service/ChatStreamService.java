@@ -12,9 +12,11 @@ import com.guyu.agentteam.entity.ScheduledTask;
 import com.guyu.agentteam.repository.AgentRepository;
 import com.guyu.agentteam.repository.ConversationMemberRepository;
 import com.guyu.agentteam.repository.ScheduledTaskRepository;
+import com.guyu.agentteam.service.BackgroundTaskManager;
 import com.guyu.agentteam.service.orchestration.AgentModelFactory;
 import com.guyu.agentteam.service.orchestration.OrchestrationService;
 import com.guyu.agentteam.service.tool.AskUserTools;
+import com.guyu.agentteam.service.tool.BackgroundTaskTools;
 import com.guyu.agentteam.service.tool.BrowserTools;
 import com.guyu.agentteam.service.tool.ComputerTools;
 import com.guyu.agentteam.service.tool.ImageGenerationTools;
@@ -27,6 +29,7 @@ import com.guyu.agentteam.service.tool.WebTools;
 import com.guyu.agentteam.service.tool.WorkspaceFileTools;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.event.AgentEventType;
+import io.agentscope.core.event.ModelCallEndEvent;
 import io.agentscope.core.event.ToolCallStartEvent;
 import io.agentscope.core.event.ToolResultEndEvent;
 import io.agentscope.core.memory.LongTermMemoryMode;
@@ -56,6 +59,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
@@ -77,17 +81,6 @@ public class ChatStreamService {
 
     /** 「只说不做」反思判定的超时：判定是短任务，超时按「无法判定」放行，不让审查拖死正常回复 */
     private static final Duration PROMISE_REVIEW_TIMEOUT = Duration.ofSeconds(60);
-
-    /**
-     * 「只说不做」反思判定提示词：交给同一模型做一次结构化判断（替代旧正则句式匹配——表述变体
-     * 追不完，角色扮演的叙述式旁白「百度开了」尤其盖不住）。判定失败按放行处理，宁漏勿冤。
-     */
-    private static final String PROMISE_REVIEW_PROMPT =
-            "你是回复审查器，判断一段AI回复是否属于「只说不做」：回复明确表示要去做某个需要动手的操作"
-                    + "（浏览网页、读写文件、执行命令、搜索、生成图片、发消息等），或叙述自己已经做了这类操作，"
-                    + "但按上下文本应实际调用工具完成，而它一条工具都没调就结束了。"
-                    + "以下情况不算：直接回答了用户的问题、纯闲聊寒暄、说明自己无法或无需执行的原因、"
-                    + "角色扮演的剧情旁白且剧情里没有声称执行现实操作。";
 
     /** 纠正指令：只进模型上下文，不落库不进聊天记录 */
     private static final String PROMISE_CORRECTION =
@@ -116,6 +109,8 @@ public class ChatStreamService {
     private final AgentMemoryService memoryService;
     private final ScheduledTaskTools taskTools;
     private final ScheduledTaskRepository tasks;
+    private final BackgroundTaskTools bgTools;
+    private final BackgroundTaskManager bgTasks;
     private final SkillSupport skillSupport;
     private final WebTools webTools;
     private final SkillTools skillTools;
@@ -125,6 +120,7 @@ public class ChatStreamService {
     private final AskUserService askUsers;
     private final McpServerService mcpServers;
     private final RoundStatsService roundStats;
+    private final BuiltinAgentService builtinAgents;
 
     public ChatStreamService(ConversationMemberRepository members,
                              AgentRepository agents, AgentModelFactory modelFactory,
@@ -135,11 +131,12 @@ public class ChatStreamService {
                              AppLogService appLogs, CoordinationLimitsService limitsService,
                              ContextCompressionService compression, AgentMemoryService memoryService,
                              ScheduledTaskTools taskTools, ScheduledTaskRepository tasks,
+                             BackgroundTaskTools bgTools, BackgroundTaskManager bgTasks,
                              SkillSupport skillSupport, WebTools webTools,
                              SkillTools skillTools, BrowserTools browserTools,
                              AskUserTools askUserTools, AskUserService askUsers,
                              ComputerTools computerTools, McpServerService mcpServers,
-                             RoundStatsService roundStats) {
+                             RoundStatsService roundStats, BuiltinAgentService builtinAgents) {
         this.members = members;
         this.agents = agents;
         this.modelFactory = modelFactory;
@@ -155,6 +152,8 @@ public class ChatStreamService {
         this.memoryService = memoryService;
         this.taskTools = taskTools;
         this.tasks = tasks;
+        this.bgTools = bgTools;
+        this.bgTasks = bgTasks;
         this.skillSupport = skillSupport;
         this.webTools = webTools;
         this.skillTools = skillTools;
@@ -164,6 +163,7 @@ public class ChatStreamService {
         this.computerTools = computerTools;
         this.mcpServers = mcpServers;
         this.roundStats = roundStats;
+        this.builtinAgents = builtinAgents;
     }
 
     /** 开启回复回合。返回 false = 已有进行中的回合（本次未开启），调用方可对其发起插话或稍后重试 */
@@ -236,7 +236,7 @@ public class ChatStreamService {
                 }
                 // 回合完整走完才把图片标记为已阅（被终止过的不标，下一回合重看后再标）
                 if (!handle.stopRequested.get()) {
-                    compression.markImagesConsumed(conv.getId());
+                    compression.markImagesConsumed(conv);
                 }
                 String endReason = handle.stopRequested.get()
                         ? com.guyu.agentteam.entity.RoundStats.END_STOPPED
@@ -281,12 +281,30 @@ public class ChatStreamService {
             List<Msg> unscopedInput = group
                     ? groupInput(conv, owner, true)
                     : support.singleChatInputUnscoped(conv.getId());
+            // 触发量与指示条同口径：工具定义 token 也计入——挂大量 MCP/技能时，
+            // 不至于指示条亮到 90% 警戒而后端触发线永不到线、压缩一直不发生
+            long toolDefs = 0;
+            try {
+                toolDefs = ConversationStreamSupport.toolDefsTokens(
+                        toolkitOf(conv, emitter, owner, handle, new ConversationStreamSupport.SegState()));
+            } catch (Exception ignored) {
+                // 工具箱构建失败按 0 计：宁可少算不阻塞回复，截断兜底仍然有效
+            }
             totalTokens = ConversationStreamSupport.estimateTokens(sysPromptOf(owner, conv.getId(), handle.taskTag))
+                    + toolDefs
                     + ConversationStreamSupport.contextTokens(null, unscopedInput);
+            // 实测锚点参与触发判定：估算只少不多，上一轮 provider 数出的注入量更准——
+            // 取 max 后触发线与指示条完全同源，估算偏低导致的「指示条亮了、触发线没到」错位消除
+            Long anchor = conv.getLastContextTokens();
+            if (anchor != null && anchor > totalTokens) {
+                totalTokens = anchor;
+            }
         }
         support.compactExplicit(emitter, conv, owner, totalTokens);
         for (Agent agent : responders) {
-            if (handle.stopRequested.get()) break;
+            // 插话到达即中断剩余计划：当前成员说完手头这条回复，剩余应答者作废，
+            // 由外层回合循环以插话为新触发继续（终止判定不变）
+            if (handle.stopRequested.get() || handle.interjected.get() != null) break;
             handle.responderNames.add(agent.getName());
             replyOne(emitter, conv, agent, handle,
                     freeChain ? discussionInput(conv, agent)
@@ -315,6 +333,11 @@ public class ChatStreamService {
         }
         synchronized (handle) {
             if (runs.get(conversationId) != handle) {
+                return false;
+            }
+            // 已请求停止的回合不再受理插话：置位也无人消费（消费点对 stopRequested 让路），
+            // 返回 false 让发送方改开新轮（消息已落库）
+            if (handle.stopRequested.get()) {
                 return false;
             }
             handle.interjected.set(msg);
@@ -360,16 +383,9 @@ public class ChatStreamService {
             }
         }
         long[] toks = support.tokenParts(conv.getId(), sysPrompt, input);
-        Map<String, Object> out = new java.util.HashMap<>();
-        out.put("conversationId", conv.getId());
-        out.put("chars", toks[0] + toolDefsTokens + toks[1]);
-        out.put("fixed", toks[0]);
-        out.put("sys", toks[0]);
-        out.put("tools", toolDefsTokens);
+        Map<String, Object> out = ConversationStreamSupport.contextSizePayload(conv.getId(), toks[0], toolDefsTokens,
+                toks[1], conv.getLastContextTokens(), support.compressionBudget());
         out.put("toolBreakdown", toolBreakdown);
-        out.put("msgs", toks[1]);
-        out.put("compressible", toks[1]);
-        out.put("budget", compression.load().budgetChars());
         return out;
     }
 
@@ -421,14 +437,30 @@ public class ChatStreamService {
         // 本轮注入上下文的字符量（系统提示 + 工具定义 + 历史）与压缩预算在回合开始时推送，前端输入区指示随之更新；
         // 工具定义用临时工具箱实测（含 MCP 挂载数量，逐轮不同），正式工具箱在本轮 attempt 循环内另行构建
         String sysPrompt = sysPromptOf(agent, conv.getId(), handle != null ? handle.taskTag : null);
+        // 后台任务完成时会话忙碌而暂存的附注：真正开轮时并入系统提示（取走即清，只注入一次；
+        // 指示条估算走 sysPromptOf 原样口径，不含这部分）
+        String bgNotes = bgTasks.drainMergeNotes(conv.getId());
+        if (!Str.isBlank(bgNotes)) {
+            sysPrompt += "\n\n" + bgNotes;
+        }
         ConversationStreamSupport.SegState seg = new ConversationStreamSupport.SegState();
+        // 回复上限从本轮进入起算（含工具箱/智能体构建，blockLast 计时区之外）
+        long roundStart = System.currentTimeMillis();
+        int replyMinutes = limitsService.load().memberMinutes();
+        // 工具运行态：空闲看门狗据此豁免工具执行期静默（ask_user/审批等待即进行中的工具调用）
+        AtomicBoolean toolRunning = new AtomicBoolean(false);
         long toolDefsTokens = 0;
         try {
             toolDefsTokens = ConversationStreamSupport.toolDefsTokens(toolkitOf(conv, emitter, agent, handle, seg));
         } catch (Exception ignored) {
             // 估算失败按 0 处理，不影响回合
         }
-        support.sendContextSize(emitter, conv.getId(), sysPrompt, input, toolDefsTokens);
+        // 分项估算回合内只算一次：回合开始的指示条推送与此后每次模型调用结束的实测刷新共用同一组数字
+        long[] estParts = support.tokenParts(conv.getId(), sysPrompt, input);
+        final long estToolDefs = toolDefsTokens;
+        // 实测锚点回合内工作副本：模型调用逐次覆盖（ReAct 循环上下文递增，最后一次即整轮峰值）
+        AtomicLong ctxAnchor = new AtomicLong(conv.getLastContextTokens() != null ? conv.getLastContextTokens() : 0);
+        support.sendContextSize(emitter, conv, estParts, estToolDefs, null);
 
         // 预告「谁即将发言」：模型思考窗口（含接龙/依次回复的间隔期）没有 reply_start，
         // 前端独立思考条靠它显示头像与身份；占位气泡出现（reply_start）后由气泡内打字点接管
@@ -488,26 +520,49 @@ public class ChatStreamService {
                                         agent.getId(), conv.getId(), seg, think));
                             } else if (ev.getType() == AgentEventType.TOOL_CALL_START) {
                                 toolCalled.set(true);
+                                toolRunning.set(true);
                                 support.closeSegment(emitter, conv, agent, seg);
                                 String tool = ((ToolCallStartEvent) ev).getToolCallName();
                                 if (!ConversationStreamSupport.selfReportedTool(tool)) {
                                     support.toolActivity(emitter, conv, agent, seg, tool, true, null, null, null);
                                 }
                             } else if (ev.getType() == AgentEventType.TOOL_RESULT_END) {
+                                toolRunning.set(false);
                                 ToolResultEndEvent end = (ToolResultEndEvent) ev;
                                 String tool = end.getToolCallName();
                                 if (!ConversationStreamSupport.selfReportedTool(tool)) {
                                     support.toolActivity(emitter, conv, agent, seg, tool, false, end.getState(),
-                                            ConversationStreamSupport.takeToolArgs(end.getToolCallId(),
-                                                    seg.toolArgs, seg.toolArgBuf),
+                                            ConversationStreamSupport.mergeAskDigest(tool,
+                                                    ConversationStreamSupport.takeToolArgs(end.getToolCallId(),
+                                                            seg.toolArgs, seg.toolArgBuf),
+                                                    askUsers.pollDigest(conv.getId())),
                                             ConversationStreamSupport.takeToolError(end.getToolCallId(), seg.toolErrorTexts));
                                 }
                             } else if (ev.getType() == AgentEventType.TOOL_CALL_DELTA
                                     || ev.getType() == AgentEventType.TOOL_CALL_END) {
                                 ConversationStreamSupport.accumulateToolArgs(ev, seg.toolArgBuf, seg.toolArgs);
+                            } else if ("MODEL_CALL_END".equals(ev.getType().name())) {
+                                // 实测锚点：provider usage 的 inputTokens（prompt_tokens）是真实完整注入量
+                                // （系统提示+工具定义+全部历史，provider 数的，不是估的）；工具循环中每次调用
+                                // 上下文递增，实时刷新指示条并覆盖会话锚点，压缩触发线与指示条从此同源。
+                                // 按 name 匹配：== 比较在同一 JVM 里曾出现同为该事件却恒 false 的怪象
+                                io.agentscope.core.model.ChatUsage u = ev instanceof ModelCallEndEvent
+                                        ? ((ModelCallEndEvent) ev).getUsage()
+                                        : null;
+                                if (u != null && u.getInputTokens() > 0) {
+                                    long measured = u.getInputTokens();
+                                    ctxAnchor.set(measured);
+                                    support.recordContextAnchor(conv, measured);
+                                    support.sendContextSize(emitter, conv, estParts, estToolDefs, measured);
+                                }
                             }
                         })
-                        .blockLast(Duration.ofMinutes(limitsService.load().memberMinutes()));
+                        // 空闲看门狗：事件间隔（且无工具在跑）超过空闲上限即收尾；回复上限从本轮进入起算
+                        .as(flux -> ConversationStreamSupport.idleGuard(
+                                flux, limitsService.load().idleMinutes(), toolRunning::get))
+                        .blockLast(Duration.ofMillis(Math.max(1000,
+                                roundStart + Duration.ofMinutes(replyMinutes).toMillis()
+                                        - System.currentTimeMillis())));
                 // closeSegment 会 drain 文本缓冲，意图判定要赶在它之前取走全文
                 String said = seg.text.getAccumulated();
                 boolean stopped = handle != null && handle.stopRequested.get();
@@ -555,6 +610,7 @@ public class ChatStreamService {
                 support.closeSegment(emitter, conv, agent, seg);
                 // 终止/失败收尾：段间缓冲残留则补落一条消息，不让已流出的思考/活动消失
                 support.persistResidue(conv, agent, seg, handle != null ? handle.taskTag : null);
+                boolean idleTimeout = e instanceof RoundIdleTimeoutException;
                 boolean timeout = ConversationStreamSupport.isBlockingTimeout(e);
                 // 只有 stopRequested 才按用户终止处理：异常链里的 InterruptedException 未必来自用户
                 // （框架/传输层超时都可能夹带），凭它判定会吞掉真实的回复失败
@@ -562,11 +618,14 @@ public class ChatStreamService {
                     // 终止：已保留部分内容，由外层循环按 stopRequested 收尾
                     return;
                 }
-                String err = timeout ? "回复超时，已中止"
+                String err = idleTimeout ? "回复空闲超时，已中止"
+                        : timeout ? "回复超时，已中止"
                         : (e.getMessage() == null ? e.toString() : e.getMessage());
-                // 消息给用户简短提示，日志补全异常链（超时另记轮次上限，便于核对配置）
+                // 消息给用户简短提示，日志补全异常链（两类超时另记对应上限，便于核对配置）
                 support.persistError(conv, agent, "「" + agent.getName() + "」回复失败：" + err,
-                        timeout ? "回复上限 " + limitsService.load().memberMinutes() + " 分钟；"
+                        idleTimeout ? "空闲上限 " + limitsService.load().idleMinutes()
+                                + " 分钟（无事件且无工具在跑）；" + ConversationStreamSupport.errorDetail(e)
+                        : timeout ? "回复上限 " + replyMinutes + " 分钟；"
                                 + ConversationStreamSupport.errorDetail(e)
                                 : ConversationStreamSupport.errorDetail(e));
                 support.send(emitter, "reply_error", Map.of("agentId", agent.getId(), "error", err));
@@ -608,7 +667,8 @@ public class ChatStreamService {
             if (!Str.isBlank(mcpNotes)) {
                 sys += "\n\n" + mcpNotes;
             }
-            // 行动纪律：压第一轮「只说不做」的第一发生概率，纠错重试只是兜底
+            // 回复语言跟随系统设置；行动纪律压第一轮「只说不做」的第一发生概率，纠错重试只是兜底
+            sys += "\n\n" + support.languageNote();
             sys += "\n\n" + support.ACTION_DISCIPLINE;
             // 微信聊天轮不注入定时任务机制：任务结果只落应用内任务会话，微信用户永远看不到，
             // 提示与工具只剩误导（曾致模型幻觉「已创建喝水提醒」、拿触发视角误读普通聊天）
@@ -698,9 +758,11 @@ public class ChatStreamService {
             taskTools.register(toolkit, conv::getId, agent::getId,
                     () -> tag != null ? tag.taskName() : null, sink);
         }
+        // 后台任务工具：启动走 execute 同款 shell 审批，管理动作免批；微信轮也挂（审批门控自会拦截）
+        bgTools.register(toolkit, conv::getId, agent::getId, sink);
         // 提问工具：定时任务后台轮不挂（没人在卡片前，挂了只会白等 5 分钟）
         if (!background) {
-            askUserTools.register(toolkit, emitter, agent, conv::getId, null, null, null);
+            askUserTools.register(toolkit, emitter, agent, conv::getId, null, null);
         }
         return toolkit;
     }
@@ -796,6 +858,10 @@ public class ChatStreamService {
                 // 手动终止已由 stop() 记日志
                 return;
             }
+            // 插话到达即停止接龙：外层回合循环以插话为新触发重新选人接龙
+            if (handle.interjected.get() != null) {
+                return;
+            }
             if (System.currentTimeMillis() >= deadline) {
                 appLogs.record(AppLog.TYPE_DISCUSSION, conv.getId(), null,
                         "自由讨论达到总时长上限（" + limitMinutes + " 分钟），自动结束");
@@ -870,10 +936,17 @@ public class ChatStreamService {
     private record Orchestrator(Agent owner, ModelPreset preset) {}
 
     /**
-     * 编排器身份解析：默认用指挥的模型预设；指挥缺失或预设不可用时退回第一个配置完整的成员。
+     * 编排器身份解析：内置「群聊编排器」pin 了专用模型则用之（合成实例，不依赖指挥/成员）；
+     * 未 pin 时默认用指挥的模型预设，指挥缺失或预设不可用时退回第一个配置完整的成员。
      * owner 与 preset 成对取同一人，避免拿 A 的密钥/温度发 B 的模型。
      */
     private Optional<Orchestrator> orchestratorOf(Conversation conv, List<Agent> pool) {
+        Optional<ModelPreset> pinned = builtinAgents.pinnedPreset(BuiltinAgentCatalog.DISCUSSION_MODERATOR);
+        if (pinned.isPresent()) {
+            return Optional.of(new Orchestrator(
+                    BuiltinAgentCatalog.syntheticAgent(BuiltinAgentCatalog.of(BuiltinAgentCatalog.DISCUSSION_MODERATOR)),
+                    pinned.get()));
+        }
         Agent owner = hostOf(conv).filter(this::hasUsablePreset)
                 .orElseGet(() -> pool.stream().filter(this::hasUsablePreset).findFirst().orElse(null));
         if (owner == null) {
@@ -975,13 +1048,25 @@ public class ChatStreamService {
                                         List<Msg> input, String replyText) {
         String userText = "";
         for (int i = input.size() - 1; i >= 0; i--) {
-            String t = input.get(i).getTextContent();
+            Msg m = input.get(i);
+            Map<String, Object> md = m.getMetadata();
+            // 跳过末尾的轮次指令/【系统行动记录】等合成消息（绕过合并标记）：
+            // 审查依据是最后一条真实用户消息，拿到指令文本会让判定整段错位
+            if (md != null && Boolean.TRUE.equals(md.get(BYPASS_HISTORY))) {
+                continue;
+            }
+            String t = m.getTextContent();
             if (!Str.isBlank(t)) {
                 userText = t;
                 break;
             }
         }
-        // 判定规则已在 sysPrompt（PROMISE_REVIEW_PROMPT），ask 只带待判材料与输出要求，不重复规则全文
+        // 判定规则已在 sysPrompt（内置回复审查器固定人设），ask 只带待判材料与输出要求，不重复规则全文；
+        // 模型：内置「回复审查器」pin 了专用模型则用之，未 pin 交给当轮回复的同一模型（原口径）
+        Optional<ModelPreset> judgePinned = builtinAgents.pinnedPreset(BuiltinAgentCatalog.REPLY_REVIEWER);
+        Agent judgeSource = judgePinned.isEmpty() ? agent
+                : BuiltinAgentCatalog.syntheticAgent(BuiltinAgentCatalog.of(BuiltinAgentCatalog.REPLY_REVIEWER));
+        ModelPreset judgeUse = judgePinned.orElse(preset);
         String ask = "【用户消息】" + ellipsis(userText, 2000)
                 + "\n\n【模型回复】" + ellipsis(replyText, 4000)
                 + "\n\n系统已确认：本轮模型一条工具都没有调用。回复文本中若出现「（该轮实际执行过：…）」等"
@@ -990,8 +1075,8 @@ public class ChatStreamService {
                 + "在 violated 字段填 true/false，reason 用一句话说明理由。";
         try (ReActAgent judge = ReActAgent.builder()
                 .name("reply-reviewer")
-                .sysPrompt(PROMISE_REVIEW_PROMPT)
-                .model(modelFactory.create(agent, preset, false))
+                .sysPrompt(BuiltinAgentCatalog.REPLY_REVIEWER_PROMPT)
+                .model(modelFactory.create(judgeSource, judgeUse, false))
                 .build()) {
             Msg decision = judge.call(List.of(new UserMessage(List.of(TextBlock.builder().text(ask).build()))),
                     PromiseReview.class)
@@ -1190,15 +1275,8 @@ public class ChatStreamService {
 
     private String orchestratorPrompt(List<Agent> pool) {
         String names = pool.stream().map(Agent::getName).collect(Collectors.joining("、"));
-        return "你是群聊的编排器：一个不参与讨论、不出现在群成员名单里的虚拟角色，职责是每轮选出下一位发言人，"
-                + "让讨论既贴合话题走向，又不让任何人被晾在一边。综合两个因素排序："
-                + "一、上下文关联度——被提问、被点名、发言里明确期待回应或能自然接住话头的成员优先；"
-                + "二、发言次数——输入末尾附有各成员发言统计，次数越少越应优先获得机会，"
-                + "关联度相近时把机会让给发言更少的成员；不要让同样两三个人包办整场讨论，也不要选刚发言的成员。"
-                + "speaker 填首选成员名，alternate 填一个不同的备选成员名；"
-                + "只有话题聊尽、最近的话都已回应、再发言只会是客套与重复时，才在 speaker 填 END、alternate 留空；"
-                + "以往讨论中的话题聊完，不代表本轮讨论该结束。"
-                + "可选成员：" + names;
+        // 固定人设单一来源：BuiltinAgentCatalog.MODERATOR_PROMPT_TEMPLATE（通讯录「系统内置」展示同一份）
+        return BuiltinAgentCatalog.MODERATOR_PROMPT_TEMPLATE + "可选成员：" + names;
     }
 
     /** 一次回复回合的取消句柄：登记运行中的 ReActAgent，终止时用框架 interrupt 中断其流式循环 */

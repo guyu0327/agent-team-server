@@ -1,5 +1,6 @@
 package com.guyu.agentteam.service.wechat;
 
+import com.guyu.agentteam.service.OutboundProxyService;
 import com.guyu.agentteam.common.Str;
 import org.springframework.stereotype.Component;
 
@@ -29,6 +30,7 @@ class WechatMediaDownloader {
 
     private final HttpClient http = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
+            .proxy(OutboundProxyService.selector())
             .build();
 
     /** 下载并解密，返回明文字节 */

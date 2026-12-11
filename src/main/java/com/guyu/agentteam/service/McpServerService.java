@@ -224,6 +224,7 @@ public class McpServerService {
         if (s == null || clients.containsKey(s.getId())) {
             return;
         }
+        McpClientWrapper client = null;
         try {
             McpClientBuilder builder = McpClientBuilder.create(safeClientName(s));
             if (McpServer.T_STDIO.equals(s.getTransport())) {
@@ -238,11 +239,13 @@ public class McpServerService {
                 }
                 if (McpServer.T_SSE.equals(s.getTransport())) {
                     builder.sseTransport(s.getUrl());
+                    builder.customizeSseClient(OutboundProxyService.mcpClientCustomizer());
                 } else {
                     builder.streamableHttpTransport(s.getUrl());
+                    builder.customizeStreamableHttpClient(OutboundProxyService.mcpClientCustomizer());
                 }
             }
-            McpClientWrapper client = builder.buildSync();
+            client = builder.buildSync();
             client.initialize().block(CONNECT_TIMEOUT);
             List<McpSchema.Tool> tools = client.listTools().block(CONNECT_TIMEOUT);
             if (tools == null) {
@@ -253,6 +256,14 @@ public class McpServerService {
             errors.remove(s.getId());
             log.info("MCP 服务器「{}」已连接：{} 个工具", s.getName(), tools.size());
         } catch (Exception e) {
+            // buildSync 已拉起 stdio 子进程：连接失败必须关掉 wrapper（close 会回收子进程），
+            // 否则用户每点一次重连就泄漏一个 npx/uvx 进程；成功时已入 clients 表由统一清理负责
+            if (client != null) {
+                try {
+                    client.close();
+                } catch (Exception ignored) {
+                }
+            }
             // 状态里回填给用户看的是短提示（超时翻译成人话），完整异常进运行日志
             String msg = e.getMessage() == null ? "" : e.getMessage();
             String text = msg.contains("Timeout on blocking read")

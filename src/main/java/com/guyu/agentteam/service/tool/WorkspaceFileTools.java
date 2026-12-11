@@ -23,6 +23,10 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
+import com.sun.jna.platform.win32.Advapi32Util;
+import com.sun.jna.platform.win32.WinReg;
+
+import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Proxy;
 import java.nio.file.Files;
@@ -31,6 +35,7 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -64,6 +69,8 @@ public class WorkspaceFileTools {
     private final com.guyu.agentteam.service.AppLogService appLog;
     /** 未做过任何设置时使用的主工作区目录（来自 yaml） */
     private final Path defaultRoot;
+    /** 应用安装目录（main.js 经 --app.install.dir 传入 + 从 jar 路径推断的兜底）：主工作区禁止落入其中 */
+    private final List<Path> installDirs;
 
     /** 允许读写的根目录，第一个是主工作区，其余是白名单目录 */
     private volatile List<Path> allowedRoots = List.of();
@@ -97,12 +104,113 @@ public class WorkspaceFileTools {
                               ConversationFileGrantRepository grants,
                               MessageRepository messages,
                               com.guyu.agentteam.service.AppLogService appLog,
-                              @Value("${app.workspace.root:./workspace}") String defaultRootDir) {
+                              @Value("${app.workspace.root:./workspace}") String defaultRootDir,
+                              @Value("${app.install.dir:}") String installDirParam) {
         this.store = store;
         this.grants = grants;
         this.messages = messages;
         this.appLog = appLog;
         this.defaultRoot = Paths.get(defaultRootDir).toAbsolutePath().normalize();
+        // 一台机器可能并存多份安装（开发副本/安装版），卸载重装任何一份都会清空它自己的目录——
+        // 守卫目录 = 本实例安装目录（main.js 传入）+ jar 结构推断 + 注册表卸载项里发现的其他副本
+        Set<Path> guards = new LinkedHashSet<>();
+        if (installDirParam != null && !installDirParam.isBlank()) {
+            guards.add(Paths.get(installDirParam.trim()).toAbsolutePath().normalize());
+        }
+        Path inferred = inferInstallRoot();
+        if (inferred != null) {
+            guards.add(inferred);
+        }
+        guards.addAll(discoverSiblingInstalls());
+        this.installDirs = List.copyOf(guards);
+    }
+
+    /**
+     * 从 jar 路径推断安装目录（兜底，防 main.js 未传参的裸跑场景）：
+     * java -jar 启动时 java.class.path 即 jar 绝对路径；打包结构为
+     * &lt;安装目录&gt;/resources/server/agent-team-server.jar，jar 目录的上两级即安装目录；
+     * 结构不符（如 IDE 跑 classes、多路径 classpath）返回 null 不设防。
+     */
+    private static Path inferInstallRoot() {
+        try {
+            String cp = System.getProperty("java.class.path", "");
+            if (cp.isBlank() || cp.contains(File.pathSeparator)) {
+                return null;
+            }
+            Path jar = Paths.get(cp).toAbsolutePath().normalize();
+            Path serverDir = jar.getParent();
+            Path resourcesDir = serverDir == null ? null : serverDir.getParent();
+            if (serverDir != null && resourcesDir != null
+                    && "server".equals(serverDir.getFileName().toString())
+                    && "resources".equals(resourcesDir.getFileName().toString())) {
+                return resourcesDir.getParent();
+            }
+        } catch (Exception ignored) {
+            // 推断失败仅缺一道防护，不影响主流程
+        }
+        return null;
+    }
+
+    /**
+     * 从系统卸载项发现本应用其他副本的安装目录（仅 Windows）：枚举 HKCU/HKLM 的
+     * Uninstall 键，DisplayName 归一后含「agentteam」即视为本应用副本；
+     * InstallLocation 缺失时从 DisplayIcon（exe 路径）反推目录。非 Windows 或读取失败返回空。
+     */
+    private static List<Path> discoverSiblingInstalls() {
+        List<Path> out = new ArrayList<>();
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        if (!os.contains("win")) {
+            return out;
+        }
+        try {
+            for (WinReg.HKEY root : new WinReg.HKEY[]{WinReg.HKEY_CURRENT_USER, WinReg.HKEY_LOCAL_MACHINE}) {
+                String uninstallPath = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+                for (String sub : Advapi32Util.registryGetKeys(root, uninstallPath)) {
+                    String keyPath = uninstallPath + "\\" + sub;
+                    String displayName = regStringValue(root, keyPath, "DisplayName");
+                    if (displayName == null) continue;
+                    String norm = displayName.toLowerCase(Locale.ROOT).replaceAll("[\\s_-]", "");
+                    if (!norm.contains("agentteam")) continue;
+                    Path dir = null;
+                    String installLocation = regStringValue(root, keyPath, "InstallLocation");
+                    if (installLocation != null && !installLocation.isBlank()) {
+                        dir = Paths.get(installLocation.replace("\"", "").trim());
+                    } else {
+                        String displayIcon = regStringValue(root, keyPath, "DisplayIcon");
+                        if (displayIcon != null && !displayIcon.isBlank()) {
+                            Path exe = Paths.get(displayIcon.split(",")[0].replace("\"", "").trim());
+                            Path parent = exe.getParent();
+                            if (parent != null) dir = parent;
+                        }
+                    }
+                    if (dir != null) {
+                        out.add(dir.toAbsolutePath().normalize());
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // 非 Windows 或 JNA 不可用：缺跨副本防护，不影响主流程
+        }
+        return out;
+    }
+
+    /** 读注册表字符串值，值不存在返回 null */
+    private static String regStringValue(WinReg.HKEY root, String keyPath, String name) {
+        try {
+            return Advapi32Util.registryGetStringValue(root, keyPath, name);
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    /** 主工作区禁止落入安装目录（含等于）：重装/卸载会整目录清空，工作区文件会随之丢失 */
+    private void assertNotInsideInstallDir(Path root) {
+        for (Path guard : installDirs) {
+            if (root.equals(guard) || root.startsWith(guard)) {
+                throw ApiException.badRequest(
+                        "主工作区不能设置在应用安装目录内（" + guard + "）：重装或卸载应用会清空该目录，请选择安装目录以外的位置");
+            }
+        }
     }
 
     @PostConstruct
@@ -122,6 +230,15 @@ public class WorkspaceFileTools {
             ensureDirs(roots);
         } catch (IOException e) {
             throw new IllegalStateException("无法创建工作区目录：" + e.getMessage(), e);
+        }
+        // 存量用户的兜底提醒：旧版本没有安装目录防护，已把主工作区设在安装目录内的要在运行日志里亮出来
+        if (savedRoot != null) {
+            try {
+                assertNotInsideInstallDir(roots.get(0));
+            } catch (ApiException e) {
+                appLog.record("error", null, null,
+                        "主工作区位于应用安装目录内，重装或卸载应用会丢失全部工作区文件，请尽快在设置→文件沙箱迁移到其他位置：" + e.getMessage());
+            }
         }
         allowedRoots = List.copyOf(roots);
     }
@@ -157,6 +274,7 @@ public class WorkspaceFileTools {
         } catch (IOException e) {
             throw ApiException.badRequest("无法创建目录：" + e.getMessage());
         }
+        assertNotInsideInstallDir(list.get(0));
         Path oldRoot = allowedRoots.get(0);
         Path newRoot = list.get(0);
         if (migrate && !newRoot.equals(oldRoot)) {
@@ -412,9 +530,15 @@ public class WorkspaceFileTools {
             quoted.append(java.util.regex.Pattern.quote(parts[i]));
         }
         java.util.regex.Matcher m = java.util.regex.Pattern.compile(quoted + "[^\\s\"')<>|*?!]*").matcher(raw);
+        // 零匹配原样返回入参引用：调用方用引用比较判脏（content != m.getContent()），
+        // 返回新对象会让每次迁移对全部消息无条件 UPDATE（几万条空写、WAL 无谓膨胀）
+        if (!m.find()) {
+            return raw;
+        }
         StringBuilder sb = new StringBuilder();
         int last = 0;
-        while (m.find()) {
+        boolean changed = false;
+        do {
             String found = m.group();
             String plain = jsonEscaped ? found.replace("\\\\", "\\") : found;
             String np = rewrite.apply(plain);
@@ -423,11 +547,12 @@ public class WorkspaceFileTools {
                 sb.append(found);
             } else {
                 sb.append(jsonEscaped ? np.replace("\\", "\\\\") : np);
+                changed = true;
             }
             last = m.end();
-        }
+        } while (m.find());
         sb.append(raw, last, raw.length());
-        return sb.toString();
+        return changed ? sb.toString() : raw;
     }
 
     private void ensureDirs(List<Path> roots) throws IOException {
@@ -468,15 +593,6 @@ public class WorkspaceFileTools {
         return conversationId == null || conversationId.isBlank()
                 ? List.of()
                 : grants.findByConversationIdOrderByGrantedAtAsc(conversationId);
-    }
-
-    /** 拼进智能体 system prompt 的文件工具使用说明（含本会话授权的文件/目录） */
-    public String promptNote(String conversationId) {
-        return promptNote(conversationId, false, false);
-    }
-
-    public String promptNote(String conversationId, boolean background) {
-        return promptNote(conversationId, background, false);
     }
 
     /**
@@ -548,7 +664,7 @@ public class WorkspaceFileTools {
     public void registerShellTool(Toolkit toolkit, Supplier<String> conversationId, OpRequestSink sink) {
         toolkit.registerTool(new GatedShellTool(
                 new ShellExecuteTool(new LocalFilesystemWithShell(allowedRoots.get(0))),
-                conversationId, sink, appLog));
+                conversationId, sink, appLog, this::stashShellOutput));
     }
 
     /** 注册 delete_file 工具：沙箱内文件/空目录永久删除，独立授权类型（OP_FILE_DELETE） */
@@ -639,6 +755,10 @@ public class WorkspaceFileTools {
             }
         }
         if (sink.request(opType, target, detail, null)) {
+            // 批准后的写入前快照：write 需对比写入前后（diff 卡片）；edit 用 old/new 参数即可，无需前像
+            if (OperationGrant.OP_WRITE.equals(opType)) {
+                stashPreWrite(conversationId.get(), args);
+            }
             return null;
         }
         return OperationGrant.OP_EDIT.equals(opType)
@@ -650,6 +770,113 @@ public class WorkspaceFileTools {
 
     private String strArg(Object[] args, int index) {
         return args != null && args.length > index && args[index] instanceof String s ? s : null;
+    }
+
+    // —— 写入前快照（diff 卡片用） ——
+
+    /** 快照上限条数：防长会话内存堆积；ReAct 工具调用串行，take 顺序与 stash 顺序天然一致 */
+    private static final int SNAPSHOT_MAX = 64;
+    /** 只给 ≤256KB 的既有普通文件存前像：大文件不做 diff，新建文件 diff 即全文新增 */
+    private static final long SNAPSHOT_FILE_MAX = 256 * 1024L;
+
+    private final java.util.LinkedHashMap<String, String> preWriteSnapshots = new java.util.LinkedHashMap<>();
+
+    /** write_file 获批后、落盘前存一份现有内容（键=会话id+'\n'+解析后路径），失败静默不影响写入 */
+    private void stashPreWrite(String conversationId, Object[] args) {
+        try {
+            String raw = strArg(args, 1);
+            if (raw == null || raw.isBlank() || conversationId == null || conversationId.isBlank()) {
+                return;
+            }
+            Path p = resolveForSnapshot(conversationId, raw);
+            if (p == null || !Files.isRegularFile(p) || Files.size(p) > SNAPSHOT_FILE_MAX) {
+                return;
+            }
+            String content = Files.readString(p, java.nio.charset.StandardCharsets.UTF_8);
+            synchronized (preWriteSnapshots) {
+                String key = conversationId + "\n" + p;
+                preWriteSnapshots.remove(key);
+                preWriteSnapshots.put(key, content);
+                while (preWriteSnapshots.size() > SNAPSHOT_MAX) {
+                    preWriteSnapshots.entrySet().iterator().remove();
+                }
+            }
+        } catch (Exception ignored) {
+            // 快照失败不影响写入流程
+        }
+    }
+
+    /**
+     * 取走写入前快照（取后即删）：路径解析口径与 stash 相同，同会话同路径才能命中；
+     * 无快照返回 null（新建文件/超限/异常，diff 按全文新增处理）。
+     */
+    public String takePreWrite(String conversationId, String rawPath) {
+        if (conversationId == null || rawPath == null || rawPath.isBlank()) {
+            return null;
+        }
+        try {
+            Path p = resolveForSnapshot(conversationId, rawPath);
+            if (p == null) {
+                return null;
+            }
+            synchronized (preWriteSnapshots) {
+                return preWriteSnapshots.remove(conversationId + "\n" + p);
+            }
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    // —— execute 输出暂存（运行命令卡片用） ——
+
+    /** execute 最近一次输出的会话级暂存：普通 @Tool 返回值不经过框架结果回调，只能工具侧自行留 handoff；
+     *  ReAct 工具调用串行，每次 execute 先清后存，end 上报取走即删 */
+    private final java.util.LinkedHashMap<String, String> shellOutputs = new java.util.LinkedHashMap<>();
+
+    /** 存/清某会话最近一次 execute 的原始输出（text 为 null 表示清除，审批被拒时防陈旧残留） */
+    public void stashShellOutput(String conversationId, String text) {
+        if (conversationId == null || conversationId.isBlank()) {
+            return;
+        }
+        synchronized (shellOutputs) {
+            if (text == null) {
+                shellOutputs.remove(conversationId);
+            } else {
+                shellOutputs.put(conversationId, text);
+            }
+        }
+    }
+
+    /** 取走某会话最近一次 execute 的原始输出（取后即删），无则 null */
+    public String takeShellOutput(String conversationId) {
+        if (conversationId == null || conversationId.isBlank()) {
+            return null;
+        }
+        synchronized (shellOutputs) {
+            return shellOutputs.remove(conversationId);
+        }
+    }
+
+    /** 快照键的路径解析：剥 /C:/ 前缀形态，相对路径落主工作区（与写入路由同口径） */
+    private Path resolveForSnapshot(String conversationId, String raw) {
+        String t = raw.trim();
+        if (t.startsWith("/")) {
+            t = t.substring(1);
+        }
+        Path p;
+        try {
+            p = Paths.get(t);
+        } catch (Exception e) {
+            return null;
+        }
+        if (!p.isAbsolute()) {
+            List<Path> roots = allowedRootsFor(conversationId);
+            if (roots.isEmpty()) {
+                return null;
+            }
+            p = roots.get(0).resolve(t);
+        }
+        return p.normalize();
     }
 
     /**

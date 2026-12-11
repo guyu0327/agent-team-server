@@ -49,10 +49,15 @@ public class Conversation {
     private String forkedFrom;
     /** 分叉层级标号：根分支 1、2、3…；分叉的分叉延续父层级 1-1、1-1-1…（列表徽标与名称后缀用） */
     private String forkLabel;
+    /** 会话标题已由用户定名（改名/手动生成）：true 后自动命名不再覆盖 */
+    private Boolean titleCustom = false;
     /** 早期历史的滚动摘要（上下文压缩产物），非空时拼进智能体 system prompt */
     private String contextDigest;
     /** 摘要水位线：记录已被摘要覆盖的最后一条消息 id，其之前的消息不再注入上下文 */
     private String digestWatermark;
     /** 定时任务归档快照：删除任务归档消息时保存的任务配置 JSON，供历史页「恢复任务」重建 */
     private String taskSnapshot;
+    /** 上下文指示实测锚点：会话最近一次模型调用的真实注入 token 数（provider usage.prompt_tokens）。
+     * 非空时指示条与压缩触发线取 max(估算, 实测)——provider 数出来的不会少算；压缩成功后清空重测 */
+    private Long lastContextTokens;
 }

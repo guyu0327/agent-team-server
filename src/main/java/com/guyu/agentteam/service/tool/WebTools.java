@@ -1,6 +1,8 @@
 package com.guyu.agentteam.service.tool;
 
 import com.guyu.agentteam.service.AnySearchService;
+import com.guyu.agentteam.service.BrowserService;
+import com.guyu.agentteam.service.OutboundProxyService;
 import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolParam;
 import io.agentscope.core.tool.Toolkit;
@@ -11,6 +13,7 @@ import org.jsoup.select.Elements;
 import org.springframework.stereotype.Service;
 
 import java.io.ByteArrayInputStream;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -41,12 +44,15 @@ public class WebTools {
         void onActivity(Map<String, Object> activity);
     }
 
-    /** 独立客户端：必须跟随重定向（http→https、补斜杠很常见）；自定义 UA 避免默认 Java UA 被 403 */
+    /** 独立客户端：重定向改为手动逐跳跟随（每一跳目标都过 validateUrl 内网校验）；自定义 UA 避免默认 Java UA 被 403；出站自动跟随系统代理（OutboundProxyService） */
     private static final HttpClient CLIENT = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
-            .followRedirects(HttpClient.Redirect.NORMAL)
+            .followRedirects(HttpClient.Redirect.NEVER)
+            .proxy(OutboundProxyService.selector())
             .build();
     private static final Duration FETCH_TIMEOUT = Duration.ofSeconds(20);
+    /** 重定向跟随上限，与 java.net.http 自动跟随（Redirect.NORMAL）的默认上限一致 */
+    private static final int MAX_REDIRECTS = 5;
     private static final String USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
                     + "Chrome/126.0.0.0 Safari/537.36";
@@ -58,6 +64,31 @@ public class WebTools {
 
     public WebTools(AnySearchService anySearch) {
         this.anySearch = anySearch;
+    }
+
+    /** 限长响应：状态码/Location/Content-Type 从上游透传，body 按 MAX_BODY_BYTES 截断读取 */
+    private record LimitedResponse(int statusCode, String location, String contentType, byte[] body) {
+    }
+
+    /**
+     * 发送请求并按 MAX_BODY_BYTES 限额读取响应体：BodyHandlers.ofByteArray() 无上限，
+     * 超大响应（Content-Type 仍是 text/html 的文件下载页）会一次性占满堆内存。
+     * 正文提取只需前若干字符，超限截断即可。
+     */
+    private static LimitedResponse sendLimited(HttpRequest request)
+            throws java.io.IOException, InterruptedException {
+        HttpResponse<InputStream> stream = CLIENT.send(request, HttpResponse.BodyHandlers.ofInputStream());
+        byte[] data;
+        try (InputStream in = stream.body()) {
+            data = in.readNBytes(MAX_BODY_BYTES + 1);
+        }
+        if (data.length > MAX_BODY_BYTES) {
+            data = java.util.Arrays.copyOf(data, MAX_BODY_BYTES);
+        }
+        return new LimitedResponse(stream.statusCode(),
+                stream.headers().firstValue("Location").orElse(null),
+                stream.headers().firstValue("Content-Type").orElse(""),
+                data);
     }
 
     /** 联网能力零配置可用（搜索匿名档），始终注册；listener 仅供展示与留痕，可为 null */
@@ -146,28 +177,45 @@ public class WebTools {
             if (url == null || url.isBlank()) {
                 return "抓取失败：url 不能为空。";
             }
-            URI uri;
+            String target;
             try {
-                uri = URI.create(url.trim());
-            } catch (Exception e) {
-                return "抓取失败：URL 格式不正确：" + url.trim();
+                // 与浏览器工具同一套内网校验（仅 http/https、禁本机/内网）：纯只读不等于可以打内网
+                target = BrowserService.validateUrl(url == null ? "" : url.trim());
+            } catch (IllegalArgumentException e) {
+                return "抓取失败：" + e.getMessage();
             }
-            String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase();
-            if (!scheme.equals("http") && !scheme.equals("https")) {
-                return "抓取失败：仅支持 http/https 链接：" + url.trim();
-            }
-            String target = uri.toString();
+            URI uri = URI.create(target);
             report(Map.of("tool", "fetch_webpage", "phase", "start", "url", target));
-            HttpResponse<byte[]> response;
+            LimitedResponse response;
+            URI current = uri;
             try {
-                HttpRequest request = HttpRequest.newBuilder(uri)
-                        .timeout(FETCH_TIMEOUT)
-                        .header("User-Agent", USER_AGENT)
-                        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-                        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-                        .GET()
-                        .build();
-                response = CLIENT.send(request, HttpResponse.BodyHandlers.ofByteArray());
+                // 手动逐跳跟随重定向：公网地址 302 跳进本机/内网同样要拦，每一跳目标都过 validateUrl
+                for (int hop = 0; ; hop++) {
+                    if (hop > 0) {
+                        current = URI.create(BrowserService.validateUrl(current.toString()));
+                    }
+                    HttpRequest request = HttpRequest.newBuilder(current)
+                            .timeout(FETCH_TIMEOUT)
+                            .header("User-Agent", USER_AGENT)
+                            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                            .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+                            .GET()
+                            .build();
+                    response = sendLimited(request);
+                    int code = response.statusCode();
+                    if (hop >= MAX_REDIRECTS || (code != 301 && code != 302 && code != 303
+                            && code != 307 && code != 308)) {
+                        break;
+                    }
+                    String location = response.location();
+                    if (location == null || location.isBlank()) {
+                        break;
+                    }
+                    current = current.resolve(location);
+                }
+            } catch (IllegalArgumentException e) {
+                reportFetchEnd(target, null, false, "重定向到受限地址");
+                return "抓取失败：" + e.getMessage() + "（重定向目标）。";
             } catch (Exception e) {
                 String reason = e.getMessage() == null ? e.toString() : e.getMessage();
                 reportFetchEnd(target, null, false, "请求网页出错：" + reason);
@@ -178,17 +226,17 @@ public class WebTools {
                 return "抓取失败：网页返回 HTTP " + response.statusCode()
                         + "（可能需要登录、已下线或反爬拦截），可换其他来源。";
             }
-            String contentType = response.headers().firstValue("Content-Type").orElse("");
+            String contentType = response.contentType();
             String lower = contentType.toLowerCase();
             if (lower.startsWith("image/") || lower.contains("pdf") || lower.contains("video/")
                     || lower.contains("audio/")) {
                 reportFetchEnd(target, null, false, "非网页内容 " + contentType);
                 return "抓取失败：该链接不是网页（Content-Type: " + contentType + "），无法提取文本。";
             }
-            byte[] body = response.body() == null ? new byte[0] : response.body();
+            byte[] body = response.body();
             try {
                 // 必须从字节流解析：jsoup 自动识别 BOM 与 <meta charset>，GBK/GB2312 老站点不乱码
-                Document doc = Jsoup.parse(new ByteArrayInputStream(body), null, uri.toString());
+                Document doc = Jsoup.parse(new ByteArrayInputStream(body), null, current.toString());
                 String title = doc.title() == null ? "" : doc.title().trim();
                 String text = extractText(doc);
                 if (text.isBlank()) {

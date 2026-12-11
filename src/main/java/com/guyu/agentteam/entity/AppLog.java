@@ -23,6 +23,7 @@ public class AppLog {
     public static final String TYPE_IMAGE = "image";
     public static final String TYPE_COMPACT = "compact";
     public static final String TYPE_TASK = "task";
+    public static final String TYPE_BG_TASK = "bg_task";
     public static final String TYPE_REPLY = "reply";
     public static final String TYPE_WECHAT = "wechat";
     public static final String TYPE_QQ = "qq";

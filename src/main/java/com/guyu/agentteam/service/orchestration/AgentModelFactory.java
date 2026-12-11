@@ -3,11 +3,13 @@ package com.guyu.agentteam.service.orchestration;
 import com.guyu.agentteam.entity.Agent;
 import com.guyu.agentteam.entity.ModelPreset;
 import com.guyu.agentteam.service.ModelPresetService;
+import com.guyu.agentteam.service.OutboundProxyService;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.transport.HttpTransport;
 import io.agentscope.core.model.transport.HttpTransportConfig;
 import io.agentscope.core.model.transport.JdkHttpTransport;
+import io.agentscope.core.model.transport.ProxyConfig;
 import io.agentscope.extensions.model.anthropic.AnthropicChatModel;
 import io.agentscope.extensions.model.anthropic.formatter.AnthropicChatFormatter;
 import io.agentscope.extensions.model.anthropic.formatter.AnthropicMultiAgentFormatter;
@@ -33,13 +35,34 @@ public class AgentModelFactory {
      * 默认 5 分钟判死（真死连接不该久等）。
      * 仅作用于 OpenAI 扩展（JdkHttpTransport）；Anthropic/Gemini 扩展走官方 SDK
      * 自带客户端，超时由 SDK 默认值控制，此处不接管。
+     * 出站自动跟随系统代理：OpenAI 传输层携带检测到的系统代理 ProxyConfig（框架原生支持），
+     * 按当前检测值缓存——系统代理开关/换端口后下一轮自动重建生效。
      */
-    private static final HttpTransport MODEL_TRANSPORT = JdkHttpTransport.builder()
-            .config(HttpTransportConfig.builder()
-                    .responseTimeout(Duration.ofMinutes(120))
-                    .readTimeout(Duration.ofMinutes(120))
-                    .build())
-            .build();
+    private static volatile String cachedProxyKey = null;
+    private static volatile HttpTransport cachedTransport = null;
+
+    /** 取共享传输层：按「当前系统代理检测值」为键缓存，检测值变化（开关/换端口）时重建 */
+    private static HttpTransport transportFor() {
+        ProxyConfig proxy = OutboundProxyService.modelProxyConfig();
+        String key = proxy == null ? "" : proxy.getHost() + ":" + proxy.getPort();
+        HttpTransport t = cachedTransport;
+        if (t == null || !key.equals(cachedProxyKey)) {
+            t = buildTransport(proxy);
+            cachedTransport = t;
+            cachedProxyKey = key;
+        }
+        return t;
+    }
+
+    private static HttpTransport buildTransport(ProxyConfig proxy) {
+        HttpTransportConfig.Builder cb = HttpTransportConfig.builder()
+                .responseTimeout(Duration.ofMinutes(120))
+                .readTimeout(Duration.ofMinutes(120));
+        if (proxy != null) {
+            cb.proxy(proxy);
+        }
+        return JdkHttpTransport.builder().config(cb.build()).build();
+    }
 
     public Model create(Agent agent, ModelPreset preset) {
         return create(agent, preset, false);
@@ -56,30 +79,43 @@ public class AgentModelFactory {
             options.temperature(agent.getTemperature());
         }
         String protocol = preset.getProtocol();
+        ProxyConfig proxy = OutboundProxyService.modelProxyConfig();
         return switch (protocol == null ? "" : protocol) {
-            case ModelPresetService.PROTOCOL_ANTHROPIC_CHAT -> AnthropicChatModel.builder()
-                    .apiKey(preset.getApiKey())
-                    .baseUrl(preset.getBaseUrl())
-                    .modelName(preset.getName())
-                    .stream(true)
-                    .defaultOptions(options.build())
-                    .formatter(multiAgent ? new AnthropicMultiAgentFormatter() : new AnthropicChatFormatter())
-                    .build();
-            case ModelPresetService.PROTOCOL_GEMINI_CHAT -> GeminiChatModel.builder()
-                    .apiKey(preset.getApiKey())
-                    .baseUrl(preset.getBaseUrl())
-                    .modelName(preset.getName())
-                    .streamEnabled(true)
-                    .defaultOptions(options.build())
-                    .formatter(multiAgent ? new GeminiMultiAgentFormatter() : new GeminiChatFormatter())
-                    .build();
+            case ModelPresetService.PROTOCOL_ANTHROPIC_CHAT -> {
+                // Anthropic 走官方 OkHttp 客户端：扩展构造器把 ProxyConfig.toJavaProxy() 交给客户端（字节码已核）
+                AnthropicChatModel.Builder ab = AnthropicChatModel.builder()
+                        .apiKey(preset.getApiKey())
+                        .baseUrl(preset.getBaseUrl())
+                        .modelName(preset.getName())
+                        .stream(true)
+                        .defaultOptions(options.build())
+                        .formatter(multiAgent ? new AnthropicMultiAgentFormatter() : new AnthropicChatFormatter());
+                if (proxy != null) {
+                    ab.proxy(proxy);
+                }
+                yield ab.build();
+            }
+            case ModelPresetService.PROTOCOL_GEMINI_CHAT -> {
+                // Gemini 走 google-genai 官方客户端：扩展把 ProxyConfig 转为原生 ClientOptions.proxyOptions（字节码已核）
+                GeminiChatModel.Builder gb = GeminiChatModel.builder()
+                        .apiKey(preset.getApiKey())
+                        .baseUrl(preset.getBaseUrl())
+                        .modelName(preset.getName())
+                        .streamEnabled(true)
+                        .defaultOptions(options.build())
+                        .formatter(multiAgent ? new GeminiMultiAgentFormatter() : new GeminiChatFormatter());
+                if (proxy != null) {
+                    gb.proxy(proxy);
+                }
+                yield gb.build();
+            }
             default -> {
                 // 部分供应商默认不返回思考内容（reasoning_content），需显式 reasoning_effort 开启；
                 // 空值不发送以兼容其他供应商。reasoning_effort 是 OpenAI 规范参数，其余格式不发送
                 if (preset.getReasoningEffort() != null && !preset.getReasoningEffort().isBlank()) {
                     options.reasoningEffort(preset.getReasoningEffort().trim());
                 }
-                yield OpenAIChatModel.builder()
+                OpenAIChatModel.Builder ob = OpenAIChatModel.builder()
                         .apiKey(preset.getApiKey())
                         .baseUrl(preset.getBaseUrl())
                         .modelName(preset.getName())
@@ -92,8 +128,8 @@ public class AgentModelFactory {
                         .nativeStructuredOutput(false)
                         .formatter(multiAgent ? new OpenAIMultiAgentFormatter() : new OpenAIChatFormatter())
                         .generateOptions(options.build())
-                        .httpTransport(MODEL_TRANSPORT)
-                        .build();
+                        .httpTransport(transportFor());
+                yield ob.build();
             }
         };
     }

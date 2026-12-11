@@ -6,6 +6,8 @@ import com.guyu.agentteam.entity.AppLog;
 import com.guyu.agentteam.entity.Conversation;
 import com.guyu.agentteam.entity.Message;
 import com.guyu.agentteam.entity.ModelPreset;
+import com.guyu.agentteam.entity.OperationGrant;
+import com.guyu.agentteam.service.tool.ToolResultText;
 import com.guyu.agentteam.repository.AgentRepository;
 import com.guyu.agentteam.repository.ConversationMemberRepository;
 import com.guyu.agentteam.repository.ConversationRepository;
@@ -24,8 +26,9 @@ import java.util.Map;
 import java.util.Optional;
 
 /**
- * 智能审批（审批官）：独立于智能体之外的专门审批模型——不进通讯录、不参与对话、无记忆无工具，
- * 除了审批其他一律不参与。每次判定按会话上下文取模型：单聊取对话智能体的预设，群聊取主导者
+ * 智能审批（审批官）：独立于智能体之外的专门审批模型——不参与对话、无记忆无工具，
+ * 除了审批其他一律不参与；通讯录「系统内置」分组可见、可指定专用模型（BuiltinAgentService）。
+ * 模型来源：内置 pin 优先；未 pin 时按会话上下文取——单聊取对话智能体的预设，群聊取主导者
  * （hostAgentId）的预设、无主导者回退第一成员；审批官实例用完即弃（与压缩摘要的
  * context-summarizer 同款范式）。
  * 会话开启智能审批后，未经会话授权落库的受控操作申请先经审批官裁决：合理放行、不合理拒绝，
@@ -50,11 +53,12 @@ public class SmartReviewService {
     private final AgentModelFactory modelFactory;
     private final ContextCompressionService compression;
     private final AppLogService appLogs;
+    private final BuiltinAgentService builtinAgents;
 
     public SmartReviewService(ConversationRepository conversations, ConversationMemberRepository members,
                               AgentRepository agents, ModelPresetRepository presets, MessageRepository messages,
                               AgentModelFactory modelFactory, ContextCompressionService compression,
-                              AppLogService appLogs) {
+                              AppLogService appLogs, BuiltinAgentService builtinAgents) {
         this.conversations = conversations;
         this.members = members;
         this.agents = agents;
@@ -63,6 +67,7 @@ public class SmartReviewService {
         this.modelFactory = modelFactory;
         this.compression = compression;
         this.appLogs = appLogs;
+        this.builtinAgents = builtinAgents;
     }
 
     /** 裁决结果：allowed=放行与否；reason=一句话依据（运行日志留痕用）。null 返回由调用方回落原流程 */
@@ -86,20 +91,31 @@ public class SmartReviewService {
      */
     public Verdict judge(String conversationId, Agent requester, String opType, String target,
                          String detail, String reason) {
-        Agent owner = modelOwnerOf(conversationId);
-        Optional<ModelPreset> preset = owner == null || owner.getPresetId() == null || owner.getPresetId().isBlank()
-                ? Optional.empty()
-                : presets.findById(owner.getPresetId());
-        if (owner == null || preset.isEmpty()) {
-            appLogs.record(AppLog.TYPE_SMART_REVIEW, conversationId, requester.getId(),
-                    "审批官不可用（该会话取不到对话模型预设），按原审批流程处理");
-            return null;
+        // 模型来源：内置「审批官」pin 了专用模型则直接用（合成实例，不依赖会话）；未 pin 走现有借模型逻辑
+        Agent modelSource;
+        ModelPreset use;
+        Optional<ModelPreset> pinned = builtinAgents.pinnedPreset(BuiltinAgentCatalog.REVIEW_OFFICER);
+        if (pinned.isPresent()) {
+            modelSource = BuiltinAgentCatalog.syntheticAgent(BuiltinAgentCatalog.of(BuiltinAgentCatalog.REVIEW_OFFICER));
+            use = pinned.get();
+        } else {
+            Agent owner = modelOwnerOf(conversationId);
+            Optional<ModelPreset> preset = owner == null || owner.getPresetId() == null || owner.getPresetId().isBlank()
+                    ? Optional.empty()
+                    : presets.findById(owner.getPresetId());
+            if (owner == null || preset.isEmpty()) {
+                appLogs.record(AppLog.TYPE_SMART_REVIEW, conversationId, requester.getId(),
+                        "工具审批器不可用（该会话取不到对话模型预设），按原审批流程处理");
+                return null;
+            }
+            modelSource = owner;
+            use = preset.get();
         }
         String ask = buildAsk(conversationId, requester, opType, target, detail, reason);
         try (ReActAgent judge = ReActAgent.builder()
                 .name("reviewer")
-                .sysPrompt(REVIEWER_PROMPT)
-                .model(modelFactory.create(owner, preset.get()))
+                .sysPrompt(BuiltinAgentCatalog.REVIEW_OFFICER_PROMPT)
+                .model(modelFactory.create(modelSource, use))
                 .modelExecutionConfig(ConversationStreamSupport.modelCallExecutionConfig())
                 .build()) {
             // 纯文本调用 + 结构化输出（合成工具路径，与压缩摘要同款做法，对各类供应商都稳）
@@ -118,7 +134,7 @@ public class SmartReviewService {
         } catch (Exception e) {
             String msg = e.getMessage() == null ? e.toString() : e.getMessage();
             appLogs.record(AppLog.TYPE_SMART_REVIEW, conversationId, requester.getId(),
-                    "审批官裁决失败（" + ellipsis(msg, 200) + "），按原审批流程处理");
+                    "工具审批器裁决失败（" + ellipsis(msg, 200) + "），按原审批流程处理");
             return null;
         }
     }
@@ -190,54 +206,14 @@ public class SmartReviewService {
         return sb.toString();
     }
 
-    /** 操作类型中文名（裁决输入用；动态 MCP 类型归为一类） */
+    /** 操作类型中文名（裁决输入用；动态 MCP 类型归为一类，不解析具体服务器名） */
     private static String opTypeName(String opType) {
-        if (opType == null) {
-            return "未知操作";
-        }
-        return switch (opType) {
-            case "write" -> "写入文件";
-            case "edit" -> "修改文件";
-            case "shell" -> "执行终端命令";
-            case "browser" -> "打开网页";
-            case "computer" -> "键鼠操控";
-            case "skill_install" -> "安装技能";
-            case "skill_update" -> "修改技能";
-            case "skill_delete" -> "删除技能";
-            case "task_create" -> "创建定时任务";
-            case "task_update" -> "修改定时任务";
-            case "task_delete" -> "取消定时任务";
-            case "file_delete" -> "删除文件";
-            case "mcp_server_create" -> "接入 MCP 服务器";
-            case "mcp_server_update" -> "修改 MCP 服务器";
-            case "mcp_server_delete" -> "删除 MCP 服务器";
-            default -> opType.startsWith("mcp_") ? "MCP 工具（外部服务器）" : opType;
-        };
+        return OperationGrant.typeName(opType, id -> null);
     }
 
     private static String ellipsis(String s, int max) {
-        if (s == null) {
-            return "";
-        }
-        String t = s.strip();
-        return t.length() <= max ? t : t.substring(0, max) + "…";
+        return ToolResultText.ellipsis(s == null ? null : s.strip(), max);
     }
-
-    /** 固定人设：审批官只做审批这一件事，判定标准内置、口径稳定 */
-    private static final String REVIEWER_PROMPT = """
-            你是「审批官」——一个只负责审批的独立角色，不是智能体，不参与对话，唯一职责是裁决智能体发出的受控操作申请。
-            你会收到一段会话近期记录（需求上下文）与一条受控操作申请，请结合需求判断该申请是否合理、是否有风险，给出裁决。
-
-            裁决标准：
-            1. allow（放行）：申请与当前需求直接相关、目标明确、风险可控，是完成任务的必要或常规步骤。
-            2. deny（拒绝）：与需求无关或已明显偏题；目标可疑（系统目录、全局配置、批量/递归删除）；命令含破坏性操作
-               （删库、格式化、rm -rf、强制覆盖、把数据发往外部）；明显超出需求范围；申请理由与操作内容对不上。
-            3. uncertain（转交用户）：影响面大但与需求相关、需求本身含糊、涉及花钱/对外发布/隐私数据，
-               或你在 allow 与 deny 之间难以判断。
-
-            原则：宁可 uncertain 转交用户，也不要错杀正常操作；不可逆操作（删除/覆盖/对外发送）从严把握；
-            只依据给到的上下文裁决，不臆测会话里没写的事。只输出裁决本身，不要附加其他内容。
-            """;
 
     /** 审批官的结构化输出：decision=allow/deny/uncertain，reason=一句话依据 */
     public static class VerdictData {

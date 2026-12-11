@@ -165,9 +165,10 @@ public class WorkspaceLayoutMigration {
                 continue;
             }
             if (Files.exists(dst)) {
-                // 目标已存在：是空壳目录（如异常残留）就把 src 并进去，非空则不动避免覆盖
-                if (isEmptyDir(dst)) {
-                    moveChildren(src, dst, name, moved);
+                // 目标已存在：上次部分迁移的半成品继续并入（重名跳过不覆盖），搬空删掉 src 才算完成；
+                // 没搬完必须置脏不写标记——否则已搬子项的引用改写被跳过、重跑又被「dst 非空」短路，永久断链
+                if (!moveChildren(src, dst, name, moved)) {
+                    allSettled = false;
                 }
                 continue;
             }
@@ -198,8 +199,8 @@ public class WorkspaceLayoutMigration {
         }
     }
 
-    /** src 目录并入已有的空壳 dst：逐个搬子项（重名跳过），搬空删掉 src 才算完成；搬不动留给下次启动续跑 */
-    private void moveChildren(Path src, Path dst, String name, Set<String> moved) {
+    /** src 目录并入 dst：逐个搬子项（重名跳过），搬空删掉 src 才算完成；返回是否全部完成 */
+    private boolean moveChildren(Path src, Path dst, String name, Set<String> moved) {
         try (Stream<Path> list = Files.list(src)) {
             for (Path child : list.toList()) {
                 Path target = dst.resolve(child.getFileName().toString());
@@ -209,18 +210,19 @@ public class WorkspaceLayoutMigration {
                 try {
                     Files.move(child, target);
                 } catch (IOException e) {
-                    return; // 有子项搬不动：不计入 moved，路径改写不进行，下次启动续跑
+                    return false; // 有子项搬不动：不置完成，下次启动续跑
                 }
             }
         } catch (IOException e) {
-            return;
+            return false;
         }
         try {
             Files.delete(src);
-            moved.add(name);
         } catch (IOException ignored) {
-            // 还有残留子项删不掉 src：下次启动续跑
+            return false; // src 删不掉：视为未完成，下次启动续跑
         }
+        moved.add(name);
+        return true;
     }
 
     /** v2 旧路径改写：files/QQ接收|微信接收/... → 根目录同名目录/...；不认识的原样返回 */

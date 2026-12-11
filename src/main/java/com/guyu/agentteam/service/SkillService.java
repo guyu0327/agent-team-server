@@ -179,11 +179,16 @@ public class SkillService {
             if (seg.isEmpty() || ".".equals(seg) || "..".equals(seg)) {
                 throw ApiException.badRequest("辅助文件路径非法：" + raw);
             }
-            if (seg.matches(".*[<>\"|?*\\p{Cntrl}].*") || seg.endsWith(" ")) {
+            // 结尾点号同样属于 Windows 非法文件名（创建时会丢失末尾点）
+            if (seg.matches(".*[<>\"|?*\\p{Cntrl}].*") || seg.endsWith(" ") || seg.endsWith(".")) {
                 throw ApiException.badRequest("辅助文件路径含非法字符：" + raw);
             }
             if (SKILL_FILE.equalsIgnoreCase(seg) || SCOPE_FILE.equalsIgnoreCase(seg)) {
                 throw ApiException.badRequest("辅助文件不能占用保留文件名：" + raw);
+            }
+            // Windows 保留设备名（con/prn/aux/nul/com1-9/lpt1-9，带任意扩展名同样命中：con.txt 也非法）
+            if (seg.matches("(?i)(con|prn|aux|nul|com[1-9]|lpt[1-9])(\\..*)?")) {
+                throw ApiException.badRequest("辅助文件路径含 Windows 保留设备名：" + raw);
             }
         }
         return p;

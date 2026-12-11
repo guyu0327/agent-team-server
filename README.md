@@ -1,5 +1,7 @@
 # 智群 AgentTeam · 服务端
 
+简体中文 | [English](README_EN.md)
+
 AI 智能体团队系统的后端。基于 [AgentScope Java] 的 ReAct 循环实现真正的智能体编排：@项目经理提一个需求，他会自动拆解任务、把工作委派给程序员和测试、按需创建项目群，完成后把总结发回你的单聊。
 
 ## 相关仓库
@@ -18,7 +20,8 @@ AI 智能体团队系统的后端。基于 [AgentScope Java] 的 ReAct 循环实
 - 失败轮不重试：流式回复因异常（API 断流/超时等）失败时，报错即终止本轮，绝不进入纠正重试——否则失败后还会静默再跑一轮，用户看到报错动画却停不下来；轮与轮的间隙也会检查停止标记，终止请求即时生效
 - 群聊回复（被动与自由讨论）统一接入 AgentScope 的 `OpenAIMultiAgentFormatter`：历史里的成员消息与用户消息都携带发言人名称，请求侧合并为带署名的 `<history>`，成员能分清「谁说了什么」，不会把其他成员的发言当成自己的历史；自由讨论的「轮到你发言」「选下一位发言人」等控制指令通过 `MessageMetadataKeys.BYPASS_MULTIAGENT_HISTORY_MERGE` 标记保持为真实用户轮，不混入历史
 - 编排者是会话角色（`conversations.host_agent_id`，V24 迁移；全局 `is_orchestrator` 退役不再读写、字段保留）：单聊一律走编排路径（任何智能体都可 create_team 拉群协作）；存量群聊按原全局编排者自动预填会话编排者（多个取最早入群者，单聊不迁移）。群聊设置了编排者时——被点名或没 @ 具体人都由他单独运行协作循环，其他成员由他调度；未设置则全员依次回复；编排者被移出群/删除时自动清空回退依次回复。`PUT /api/conversations/{id}/host` 设置/更换/清除，建群请求 `hostAgentId` 直接指定，谁拉群谁默认是该群编排者
-- 群聊模式（`chat_mode`）：被动（默认，按上述规则）| 自由讨论。自由讨论全员接龙（编排者角色休眠，选到也按普通成员回复，切回被动自动恢复）：由虚拟「编排器」逐轮选出下一位发言人——不落库、不进群成员名单的决策角色，模型默认用编排者的预设（缺失时回退第一个配置完整的成员，owner 与 preset 成对取同一人），决策同时给出首选与备选、按 7:3 加权随机，并参考输入末尾附的发言统计，避免同样两三个人包办整场讨论；直到编排器判定结束、达到总超时或用户终止（ReAct 迭代与接龙轮数不再设上限，时长完全由「协作限制」兜底）；编排器决策有兜底链路——结构化输出解析失败自动重试一次（强调按字段作答），首选缺失或匹配不上时备选直接顶上，模型纯文本回答按成员名兜底解析（成员名优先于结束关键词），首轮解析失败自动指定成员开场，判定结束/超时/解析失败/决策失败等收场原因均记运行日志（`type=discussion`）；提示词锚定上下文关联度（被提问、被点名、发言里明确期待回应的成员优先）并鼓励成员互相提问接话，避免讨论后期越来越沉默；`PUT /api/conversations/{id}/mode` 切换，建群时可通过 `chatMode` 直接指定
+- 群聊模式（`chat_mode`）：被动（默认，按上述规则）| 自由讨论。自由讨论全员接龙（编排者角色休眠，选到也按普通成员回复，切回被动自动恢复）：由虚拟「编排器」逐轮选出下一位发言人——不落库、不进群成员名单的决策角色，模型默认用编排者的预设（缺失时回退第一个配置完整的成员，owner 与 preset 成对取同一人），决策同时给出首选与备选、按 7:3 加权随机，并参考输入末尾附的发言统计，避免同样两三个人包办整场讨论；直到编排器判定结束、达到总超时或用户终止（ReAct 迭代与接龙轮数不再设上限，时长完全由「回合限制」兜底）；编排器决策有兜底链路——结构化输出解析失败自动重试一次（强调按字段作答），首选缺失或匹配不上时备选直接顶上，模型纯文本回答按成员名兜底解析（成员名优先于结束关键词），首轮解析失败自动指定成员开场，判定结束/超时/解析失败/决策失败等收场原因均记运行日志（`type=discussion`）；提示词锚定上下文关联度（被提问、被点名、发言里明确期待回应的成员优先）并鼓励成员互相提问接话，避免讨论后期越来越沉默；`PUT /api/conversations/{id}/mode` 切换，建群时可通过 `chatMode` 直接指定
+- 回复语言（跟随系统语言）：桌面端设置页切换语言（中文/English）时同步至后端（`app_settings` 的 `app.language`，`GET/PUT /api/settings/language`），三条回复链路（单聊/群聊成员直答、编排者轮、协作被委派成员）的系统提示注入回复语言指令——中文设置注入「始终使用简体中文回复（代码、命令、路径与专有名词除外）」、英文设置为英文同款；两态都显式注入（混合语言输入下回复语言的确定性更好），进行中的回合不受影响、下一轮生效；上下文压缩摘要与自由讨论选人决策不注入（摘要跟随会话内容语言，选人输出为结构化成员名）
 
 ### 编排协作（透明协作）
 四个团队工具在编排路径上挂载（单聊与群聊编排者轮——单聊人人可拉群协作；被动群里未当编排者的成员 @ 回复不挂）：
@@ -36,20 +39,20 @@ AI 智能体团队系统的后端。基于 [AgentScope Java] 的 ReAct 循环实
 - 编排者系统提示明确：受控操作被拒绝（如终端命令未获授权）时必须在群里说明情况与调整方案，不许默默跳过
 - 编排者提前感知成员能力：`list_team` 返回成员职责与能力（是否具备图像生成），系统提示也注入成员能力清单，绘图任务只会委派给具备图像生成的成员
 - 回复进行中可随时终止：`POST /api/conversations/{id}/stop`（覆盖普通回复、编排协作与自由讨论，直接掐断在途模型请求并按拒绝唤醒待审批请求，已产生的输出保留——正文段照常收口落库，思考/联网/浏览/工具活动等段间残留由 `ConversationStreamSupport.persistResidue` 补落成消息，不随缓冲丢弃）
-- 限制：ReAct 迭代不设上限；整体与单成员时长可在设置页配置（默认 60 / 5 分钟，持久化于 `app_settings` 的 `coordination.limits`），到时自动终止
+- 限制：ReAct 迭代不设上限；回合总时长、单次回复与空闲超时可在设置页配置（默认 60 / 5 / 5 分钟，持久化于 `app_settings` 的 `coordination.limits`），到时自动终止。总时长从回合进入即计时（含工具注册、智能体构建等准备段，到点由守护线程掐断在跑调用并撤下审批/提问/计划确认卡片）；空闲超时=事件间隔超限且无工具在跑即中止（模型/网关静默挂死不再白等总时长，长命令与 ask_user/审批/计划确认等待属进行中的工具调用不计空闲）；单聊、群聊、协作、外部通道全部回复回合通用
 
 ### 文件工具（沙箱）
 - 所有智能体（含普通单聊直答）都运行在 ReAct 循环上，文件能力来自 AgentScope harness 的 `FilesystemTool`：`read_file` / `write_file` / `edit_file` / `grep_files` / `glob_files` / `list_files`，另有 `execute` 终端命令工具（Windows 下为 cmd）
 - 沙箱 = 主工作区目录 + 白名单目录 + 会话授权目录：相对路径解析到主工作区；绝对路径必须落在允许范围内，越界请求会返回错误说明供模型自行纠正；Windows 多盘符按路径自动路由到对应文件系统
 - 会话授权：用户在聊天输入框附加文件/文件夹后，该路径自动对本会话开放读写（`conversation_file_grants` 表）；编排者建群时会把发起会话的授权复制一份到项目群（两份副本互相独立），文件工具的作用域全程跟随当前协作目标会话，群内撤销立即生效
-- 通过 `PUT /api/settings/workspace` 运行时修改全局沙箱，立即生效，重启不丢（持久化于 `app_settings` 表）
+- 通过 `PUT /api/settings/workspace` 运行时修改全局沙箱，立即生效，重启不丢（持久化于 `app_settings` 表）；主工作区与白名单目录禁止设到应用安装目录内（含同机其他副本的安装目录——重装/卸载会清空该目录），违规保存返回 400，存量违规配置在启动检查时记运行日志警告
 - 文件/目录选择：桌面壳调用系统资源管理器原生对话框，前端拿到真实路径后交给后端
 
 ### 受控操作审批（人审卡片）
 - 写入（`write_file`）、修改（`edit_file`）、终端命令（`execute`）、打开网页（`browser_open`）与键鼠操控（`computer`，见「本机键鼠操控」，无白名单项）是受控操作：智能体发起时回复暂停，前端弹出审批卡片，展示发起智能体、操作类型、目标文件/网址与完整内容/命令
 - 四个决定：**允许一次** / **本会话允许**（持久化于 `operation_grants` 表，按会话+操作类型生效，同类操作后续不再询问，并立即放行该会话同类型的其他待审批请求）/ **拒绝** / **加入白名单**（仅打开网页：把目标域名写入全局白名单并放行本次，同会话其他命中该域名的待审批请求一并放行）；卡片 120 秒未响应按拒绝处理
 - 被拒或超时的操作不会执行，模型收到拒绝说明并被告知不要反复重试；会话删除或消息重置时自动清除本会话授权；终止协作/讨论或归档会话时按拒绝唤醒全部待审批请求
-- 任务触发回合的自动放行：定时任务后台触发时没有人在审批卡片前，按任务级「后台自动放行」配置直接决定——终端命令按 `auto_shell`（默认不放行）、打开网页按 `auto_browser`（默认不放行）、写入/修改按 `auto_write`（默认放行），未放行的操作立即按拒绝返回（不再空等 120 秒）；放行与拒绝均记入运行日志（「后台自动放行」/「后台未授权拒绝」）；编排者本人与被 `delegate` 成员的审批均跟随任务策略，对话里手动执行不受影响、仍走人审卡片（V10 迁移 `auto_write` / `auto_shell`，V17 迁移 `auto_browser`，任务表单可开关）
+- 任务触发回合的自动放行：定时任务后台触发时没有人在审批卡片前，按任务级「后台自动放行」配置直接决定——写入/修改按 `auto_write`（默认放行）、终端命令按 `auto_shell`（默认不放行）、打开网页按 `auto_browser`（默认不放行），放行类型显式穷举：键鼠操控与未知类型在后台轮一律拒绝（无人监督时不给真实屏幕操作开口子），未放行的操作立即按拒绝返回（不再空等 120 秒）；放行与拒绝均记入运行日志（「后台自动放行」/「后台未授权拒绝」）；编排者本人与被 `delegate` 成员的审批均跟随任务策略，对话里手动执行不受影响、仍走人审卡片（V10 迁移 `auto_write` / `auto_shell`，V17 迁移 `auto_browser`，任务表单可开关）
 - 框架 `FilesystemTool` 没有删除工具，删除文件只能经 `execute` 命令完成，同样需要审批
 - 决定接口：`POST /api/conversations/{id}/op-grant`（`requestId` + `decision: once|conversation|deny|whitelist`）
 - 会话工具授权可查可撤可开：`GET /api/conversations/{id}/op-grants` 列出本会话已授权的受控操作（opType + 授权时间），`DELETE /api/conversations/{id}/op-grants/{opType}` 撤销，`PUT /api/conversations/{id}/op-grants/{opType}` 主动开启（等同审批卡「本会话允许」，落库后同类操作不再弹卡，开启记运行日志）——审批判定每次调用实时查库，开/撤即时生效；前端「会话授权」弹层分「文件」与「工具」两区展示，工具区 5 类操作一行一个开关
@@ -64,7 +67,7 @@ AI 智能体团队系统的后端。基于 [AgentScope Java] 的 ReAct 循环实
 - 历史列表：`GET /api/conversations?archived=true`，可选 `agentId` 过滤与其相关的会话（单聊命中或群聊含该成员）
 
 ### 上下文压缩（滚动摘要）
-- 注入模型的总量有字符预算（默认 5 万，K 单位设置范围 20K-500K，`app_settings` 的 `context.compression` 持久化，`GET/PUT /api/settings/context-compression` 读写）：回合开始时按总注入量（系统提示词 + 拼装输入的真实字符，与前端上下文指示条同一口径）达到预算 90% 则触发压缩——把水位线之后较旧的一段消息连同旧摘要一起，用回复智能体自己的模型纯文本调用压缩成一份完整新摘要，水位线推进；摘要拼进智能体 system prompt（「会话早期历史摘要」），近期消息保留原文
+- 注入模型的总量有字符预算（默认 5 万，K 单位设置范围 20K-500K，`app_settings` 的 `context.compression` 持久化，`GET/PUT /api/settings/context-compression` 读写）：回合开始时按总注入量达到预算 90% 则触发压缩——总注入量优先取会话实测锚点（`conversations.last_context_tokens`，V37 迁移：每次模型调用以 provider usage 的真实 prompt_tokens 覆盖，压缩成功/图片已阅/清空会话后失效回落），无锚点按字符估算（系统提示词 + 工具定义 + 拼装输入的真实字符，图片按每张 ≈1200 token 计入），与前端上下文指示条同一口径——把水位线之后较旧的一段消息连同旧摘要一起，用回复智能体自己的模型纯文本调用压缩成一份完整新摘要，水位线推进；摘要拼进智能体 system prompt（「会话早期历史摘要」），近期消息保留原文
 - 压缩在后台执行、不阻塞回合：`compress_start` / `compress_end` 事件显性化起止（前端指示条转圈跟随全程），本轮回复按预算截断历史先行，新摘要下一轮生效
 - 摘要与水位线持久化于 `conversations.context_digest` / `digest_watermark`（V5 迁移），重启不丢；单聊、群聊、编排协作、自由讨论共用同一条注入路径，自动生效
 - 压缩失败（模型调用异常/超时）自动降级为按预算纯截断（从最新往回取）并进入 10 分钟暂缓期，只记日志不阻塞回复，暂缓期后自动重试；`compress_end`（`ok=false`）带回最近一次失败原因供前端展示；最新一条消息（本轮用户消息）无论多大都保留
@@ -81,7 +84,7 @@ AI 智能体团队系统的后端。基于 [AgentScope Java] 的 ReAct 循环实
 ### 运行日志（app_logs）
 - 关键事件落库，便于排查问题：`error` / `op_request` / `op_decision` / `coordination` / `discussion` / `image` / `compact` / `task` / `wechat` / `api_error`（编排委派的完整任务卡也记在此处，`coordination` 类型）
 - 写入经内存队列异步批量落库（业务线程只入队），避免 SQLite 单连接被日志阻塞；队列满丢弃新日志并限流告警
-- 保留 30 天，批量写入后低频触发过期清理；查询走 `GET /api/logs`，支持 `type` / `from` / `to` / 分页，前端「设置-数据管理-查看日志」即基于此
+- 保留 30 天，批量写入后低频触发过期清理；查询走 `GET /api/logs`，支持 `type` / `from` / `to` / 分页，前端「设置-数据与工作区-查看运行日志」即基于此
 
 ### 图片消息（多模态）
 - 附加文件时按内容自动识别类型：文件夹 / 图片 / 普通文件，授权表随之记录 `type`
@@ -106,13 +109,24 @@ AI 智能体团队系统的后端。基于 [AgentScope Java] 的 ReAct 循环实
 - 辅助文件：`install_skill` 可选 `files` 参数多文件安装（路径白名单校验防穿越）；技能详情页可查看清单并直达所在文件夹
 
 ### 联网工具（web_search / fetch_webpage）
-- 无条件注册到所有智能体（单聊/群聊成员、编排者、被委派成员、微信与定时任务轮均生效），只读免审批：`web_search`（AnySearch 搜索，返回现成 Markdown 结果，`max_results` 1–10）与 `fetch_webpage`（直连 HTTP 抓取 + jsoup 正文提取，自动剔除脚本/导航噪声、兼容 GBK 站点，仅允许 http/https，响应体 2MB 上限，正文默认 6000 字符可调）
+- 无条件注册到所有智能体（单聊/群聊成员、编排者、被委派成员、微信与定时任务轮均生效），只读免审批：`web_search`（AnySearch 搜索，返回现成 Markdown 结果，`max_results` 1–10）与 `fetch_webpage`（直连 HTTP 抓取 + jsoup 正文提取，自动剔除脚本/导航噪声、兼容 GBK 站点，仅允许 http/https 且禁访本机/内网——按解析后的地址归一判定，重定向逐跳跟随并复检，响应体 2MB 上限，正文默认 6000 字符可调）
 - AnySearch 走 MCP 兼容 JSON-RPC（`api.anysearch.com/mcp`），匿名免费档零配置即用；可选配置 API Key 提升额度（`GET/PUT/DELETE /api/settings/anysearch`，DPAPI 加密存储、只回传 `hasKey` 状态）
+- 网络代理三模式（`GET/PUT /api/settings/outbound-proxy`，key=`web.proxyMode`/`web.proxyAddress`）：直接连接 / 跟随系统（默认，JVM 启动参数 `-Djava.net.useSystemProxies=true`，JDK 默认 ProxySelector 读操作系统设置）/ 手动配置（`http://host:port`，裸 host:port 归一化）——统一动态 ProxySelector 每请求读当前模式，保存即时生效；覆盖联网搜索/网页抓取、文生图、对话模型（三协议框架原生支持：OpenAI 兼容走 `HttpTransportConfig.proxy` 按实际代理地址缓存重建、Anthropic 走 Builder.proxy→OkHttp、Gemini 走 Builder.proxy→genai ProxyOptions）、MCP 远程服务器（`customizeSseClient`/`customizeStreamableHttpClient`）与 QQ/微信/语音转写通道；浏览器自动化（Playwright 真实浏览器）跟随系统代理；本机回环/内网/链路本地/单标签主机名始终绕过代理，代理连不通不自动回落直连（失败带代理地址可见）
 - 联网记录：每次搜索/抓取经 SSE `web_activity` 事件实时推送前端提示条，并随发言段落持久化到 `messages.web_activity`（V15 迁移，JSON），聊天页气泡下方「联网记录」折叠条可回看（关键词/站点/网址/标题与失败原因）
+
+### 后台任务（background_tasks）
+- 四个工具无条件注册到所有智能体轮次（单聊/群聊成员、编排者与被委派成员、定时任务后台轮、微信轮）：`run_in_background` 后台启动命令（Windows 经 `cmd /c`，工作目录默认会话工作区、可指定且禁止越出工作区根目录）、`read_background` 读状态与输出尾部（省略 task_id 取最新任务，tail_chars 默认 1200 上限 8000）、`stop_background` 终止（`taskkill /PID x /T /F` 整树杀）、`list_background` 列举本会话任务；`execute` 与 `run_in_background` 的工具描述互相引导——预计超过 30 秒的命令（递归扫描/批量复制/安装/下载等）应选后台执行，避免前台阻塞整轮
+- 启动即返回回执（任务 ID/PID/日志路径），进程完全脱管：stdin 关闭、`redirectErrorStream` 合并输出、守护泵线程逐行落日志 `data/bgtasks/{taskId}.log`（`app.background-task.log-dir` 可配，桌面端固定传 `%APPDATA%/agent-team-desktop/data/bgtasks`）；运行中捕获上限 64MB（超限截断并标记），结束后超 4MB 自动压缩为头 64KB + 截断标记 + 尾 3MB
+- `run_in_background` 走与 `execute` 完全相同的 shell 审批链路（OP_SHELL：人审卡片/会话授权/智能审批/域名白名单之外的后台轮任务级自动放行），其余三个管理工具免审批（只能操作本会话已启动的任务）
+- 完成自动唤醒：任务自然退出（成功或失败）后广播 `bgtask_end` SSE 给观察者，再按防抖窗口（2 秒内同会话多任务结束合并为一条）聚合唤醒——会话空闲即经自主回合通道（复用定时任务的 Broadcast 扇出）以用户消息身份注入唤醒附注（任务描述/命令/退出码/最近 800 字输出 +「不要重新执行已完成的工作」；`senderId=bgtask` 标记，模型侧按用户轮次参与上下文，界面与导出不渲染，任务状态由前端胶囊承载）并开轮汇报；回合忙碌则并入附注缓存（总量上限 8000 字），下一轮开轮前并入系统提示；手动终止不唤醒（无新信息）、群聊无主导者不唤醒、会话已归档不唤醒；唤醒失败回落并入附注
+- 运行日志记录走独立 `bg_task` 类型（区别于定时任务的 `task`）：「应用重启打断」「任务结束」两条含**全量命令**与退出码（60 字预览只用于折叠行标题、`list_background` 清单与唤醒附注），「任务失败」走 `error` 类型并叠加尾部 2000 字输出（报错分层：日志必须全）；前端日志弹窗按「后台任务」标签/筛选/采集/清理独立呈现
+- 生命周期：归档/删除/清空消息自动终止该会话全部后台任务，彻底删除会话连带删除日志文件；应用启动扫描将遗留 running 标记为 interrupted；停机 @PreDestroy 全量终止；REST 供前端任务胶囊使用——`GET /api/conversations/{id}/background-tasks` 列举、`DELETE /api/background-tasks/{taskId}` 用户手动终止（不经审批链，直接树杀）
+- V36 迁移建 `background_tasks` 表（命令/描述/PID/状态/退出码/起止时间/日志路径与字节数/唤醒状态）及会话、状态两个索引
 
 ### 工具调用上报（tool_activity）
 - 除自带丰富展示的联网/浏览器工具外，其余工具（文件读写、终端命令、图片生成、技能、定时任务等）的调用由框架事件流统一上报：`ToolCallStartEvent` / `ToolResultEndEvent` 驱动，SSE `tool_activity` 事件实时推送「正在读取文件/正在执行命令…」提示条（payload 含工具名、阶段、智能体与会话）；end 结果随发言段落持久化到 `messages.tool_activity`（V19 迁移，JSON），气泡下方「工具调用」折叠条展开可看每次调用的工具与成败；智能审批的审批官过程（`tool=smart_review`）同走本通道：start 实时提示「正在智能审批」，end 结论条目（含理由与耗时）随消息持久化
-- 目标详情：工具入参经 `ToolCallDeltaEvent` / `ToolCallEndEvent`（参数 JSON 流式增量）按 callId 拼接解析，end 上报带出 `target`（文件/目录绝对路径、命令或名称摘要）与 `openPath`（可打开路径，相对路径按主工作区解析）；前端折叠条据此展示详情，文件与目录点击经系统默认方式打开
+- 运行命令条目：`execute` 的 end 落库三件套——`command`（完整命令）、`output`（原始输出，保头截尾 2000 字符，框架输出的「Exit code: N」头尾标记已裁剪避免与徽标重复）与 `exitCode`（非 0 前端标红）；输出取自工具侧会话级暂存（`GatedShellTool` 执行时经 `WorkspaceFileTools.stashShellOutput` 暂存、end 上报取走——普通 `@Tool` 返回值不经过框架结果回调），命令执行前先清暂存防陈旧残留
+- 目标详情：工具入参经 `ToolCallDeltaEvent` / `ToolCallEndEvent`（参数 JSON 流式增量）按 callId 拼接解析，end 上报带出 `target`（文件/目录绝对路径、命令或名称摘要；`execute` 优先取模型附带的 `description` 一句意图，未带则回退命令）与 `openPath`（可打开路径，相对路径按主工作区解析）；前端折叠条据此展示详情，文件与目录点击经系统默认方式打开
 - 覆盖三个执行链路：单聊/群聊直答（`ChatStreamService`）、编排者轮、协作被 `delegate` 成员轮（`OrchestrationService`）；工具名经 i18n 映射为中文标签（读取文件/写入文件/执行命令等），未知工具回退原始名
 
 ### 提问工具（ask_user）
@@ -167,16 +181,16 @@ AI 智能体团队系统的后端。基于 [AgentScope Java] 的 ReAct 循环实
 
 ### QQ 通道（QQ 开放平台 Bot API）
 - 扫码绑定：`POST /api/qq/qr/start` 创建绑定任务（32 字节随机 key），二维码指向官方 openclaw 连接页，`POST /api/qq/qr/poll` 每 2 秒轮询（status 2=完成、3=过期），完成后返回 bot_appid + bot_encrypt_secret（AES-256-GCM 解密，密钥即建任务 key）自动走凭证保存；也可在弹层手动填 appId/AppSecret 经 `POST /api/qq/credential` 校验保存。凭证与通道设置持久化于 `app_settings`（`qq.bot` / `qq.channel`），`PUT /api/qq/settings` 维护处理智能体、回复长度上限（200–20000，默认 2000）、回合超时（默认 10 分钟）、后台自动放行与私聊/群聊响应策略（open / 白名单）；`POST /api/qq/disconnect` 断开并停 WSS；`POST /api/qq/reset` 重置会话（旧会话归档、绑定迁移新会话）；`GET /api/qq/status` 返回连接状态、机主 openid 与最近联系人（seen，最近 50，含被拒消息，供前端一键加名单）
-- 收消息：`java.net.http` WebSocket 长连接官方网关（intents 群 @ 与私聊），断线 Resume（op 6）补发、指数退避重连（上限 30s）；markSeen 去重后按 `qq_bindings`（V20 迁移）路由到 `channel=qq` 会话——群会话以群 openid 为对端、`qq_kind` 列（V21）区分 c2c/group（存量自动回填），会话以「QQ · 尾号」「QQ群 · 尾号」命名（不用成员 openid 当群对端：同一用户私聊与群内是两个不同 openid）；同一机器人平台只允许一条 WSS 连接（与他处绑定互踢）
+- 收消息：`java.net.http` WebSocket 长连接官方网关（intents 群 @ 与私聊），断线 Resume（op 6）补发、指数退避重连（上限 30s），心跳带 ACK 看门狗（连续两个周期无应答判定半开连接，主动断开重连）；停止通道后在途握手与到达消息不再分发（防僵尸连接）；markSeen 去重后按 `qq_bindings`（V20 迁移）路由到 `channel=qq` 会话——群会话以群 openid 为对端、`qq_kind` 列（V21）区分 c2c/group（存量自动回填），会话以「QQ · 尾号」「QQ群 · 尾号」命名（不用成员 openid 当群对端：同一用户私聊与群内是两个不同 openid）；同一机器人平台只允许一条 WSS 连接（与他处绑定互踢）
 - 权限边界（机主模型）：仅机主（扫码绑定人，openid 存凭证 `ownerOpenid`）的回合挂载工具；非机主回合零工具纯聊天（`TaskTag.noTools` → 空 Toolkit + 纯聊天提示词，只读文件工具同样禁用——能读就能翻授权目录）；群白名单只决定响应哪些群（名单外静默），群内全员可对话；键鼠操控与浏览器对 QQ 通道硬编码关闭；重存同机器人保留原机主、换绑清空（旧 JSON 凭证经 `@JsonIgnoreProperties` 兼容）
-- 回复管线：走 `ChatStreamService.stream()` 全管线后台回合（审批按通道配置自动放行，机制与微信通道同构）；群事件携带发送者昵称/角色，落 `messages.sender_name`/`sender_role`（V22/V23 迁移）——气泡展示「昵称（完整 openid）」+ 群主/管理员徽标，模型上下文注入发送者身份说明（昵称可改，认人以固定 ID 为准）；出站文本攒批推送：段落落定即攒、按字符阈值或轮末冲刷，被动回复回传事件 `msg_id`（平台限制每条消息 5 条回复 / 5 分钟，`msg_seq` 递增），access_token 缓存提前 2 分钟刷新
+- 回复管线：走 `ChatStreamService.stream()` 全管线后台回合（审批按通道配置自动放行，机制与微信通道同构）；群事件携带发送者昵称/角色，落 `messages.sender_name`/`sender_role`（V22/V23 迁移）——气泡展示「昵称（完整 openid）」+ 群主/管理员徽标，模型上下文注入发送者身份说明（昵称可改，认人以固定 ID 为准）；出站文本攒批推送：段落落定即攒、按字符阈值或轮末冲刷，被动回复回传事件 `msg_id`（平台限制每条消息 5 条回复 / 5 分钟，`msg_seq` 递增——提前的失败提示与攒批推送共用同一额度计数，不会发出第 6 条被平台拒收），access_token 缓存提前 2 分钟刷新
 - 出站发图：推送前抽取回复文本里的本地图片引用（`![](路径)`），校验存在 + 图片扩展名 + 落在授权目录内（主工作区 + 白名单 + 本会话授权，防任意磁盘文件经 QQ 外泄）后，按官方富媒体协议上传发送——≤3MB 内联直传（base64 直接进 `/files`）、更大走 `upload_prepare` → 分片 PUT COS 预签名地址 → `upload_part_finish` → `/files` 合并（md5/sha1 全文件 + md5_10m 前 10002432 字节，file_size/block_size 为 JSON 字符串，分片 index 平台按 1 起算），以 msg_type 7 发出并计入被动回复额度；发图前先冲掉已攒文字保证顺序，http 外链引用原样保留在文本，剔除引用后的成片空行自动压缩
 - 实时可见：与微信/定时任务通道一样经 `Broadcast` 扇出 SSE，桌面端对应会话只读展示、机主消息靠右归属
 
 ### 实时语音转写（讯飞流式听写）
 - WebSocket 端点 `/api/asr/stream`：前端发二进制 16k PCM 音频与 `{"type":"stop"}` 控制帧；后端按讯飞节奏（40ms / 1280B 一帧，base64）装帧转发到 `wss://iat-api.xfyun.cn/v2/iat`，识别结果转为 `{type:partial|final|error|end}` JSON 回传
 - 每条前端连接一个 `SessionBridge`：队列缓冲（满丢最旧保延迟）、发送链串行化、60 秒上限自动收尾、stop 后排空残余等 final 再关，所有清理路径收敛到幂等 `shutdown()`
-- 鉴权 URL 每次连接即时生成（HmacSHA256 签名，RFC1123 GMT date，本机时钟偏差需在 5 分钟内）；错误码透传中文提示（10105 鉴权、11200 免费次数用尽等）
+- 鉴权 URL 每次连接即时生成（HmacSHA256 签名，RFC1123 GMT date，本机时钟偏差需在 5 分钟内）；date 严格按 RFC1123 补零（「04 Dec」而非「4 Dec」——讯飞的日期解析器拒绝单数字日，每月 1-9 日曾因此必被拒）且 query 按标准 URL 编码（空格为 %20 而非表单编码的 +）；错误码透传中文提示（10105 鉴权、11200 免费次数用尽等），握手失败时一并带出讯飞返回的完整 message（apikey 不存在/时钟偏移/IP 不允许等）
 - 配置持久化于 `app_settings`（key=`asr.streamConfig`），经 `GET/PUT /api/settings/asr-stream` 读写；三项全部留空保存则清除配置
 
 ## 功能特性
@@ -196,7 +210,7 @@ AI 智能体团队系统的后端。基于 [AgentScope Java] 的 ReAct 循环实
 - 插话：回复进行中发送消息立即落库上屏，当前成员说完手头回复后剩余原计划作废、以插话为新触发继续（单聊接着回 / 被动群按插话重新选人 / 自由讨论重新选人）；开轮 `putIfAbsent` 原子占位，兜底多窗口与后台触发（定时任务撞车顺延、通道等空闲重试）互斥
 - 回复字数范围：智能体可设单条回复字数范围（默认 0–120，软引导非硬截断），长内容按独立行 `---` 自动分段成多条消息
 - 本机键鼠操控：Robot 截屏/点击/按键/键入四类操作，全屏降采样 + 局部放大两段式定位与落点局部核对图，审批走人审卡片，后台轮不开放；不再设全局开关，工具常驻挂载（后台轮除外）
-- 上下文压缩：注入总量达预算 90% 自动滚动摘要（后台执行不阻塞回复，设置页可调预算与开关），图片首轮看完即降级为文字注记，`view_image` 工具按需重看
+- 上下文压缩：注入总量达预算 90% 自动滚动摘要（总量优先取 provider 实测锚点 `last_context_tokens`，无锚点回落字符估算；后台执行不阻塞回复，设置页可调预算与开关），图片首轮看完即降级为文字注记，`view_image` 工具按需重看
 - 运行日志：协作/讨论/审批/生图/压缩/错误等关键事件异步落库，可按类型与时间范围查询
 - 智能体长期记忆：框架 AGENT_CONTROL 模式，智能体自己决定记住什么，SQLite 落库、跨会话生效，可查看与清空
 - 定时任务：单次 / 每天 / 每周 / 固定间隔四种触发，独立任务会话（线程或项目群）不污染普通聊天，用户与智能体均可增删改查，错过的单次任务 24h 内补发；后台触发回合按任务配置自动放行受控操作（写改默认放行、命令默认不放行），触发轮只输出文字未实际执行时自动纠错重试（最多两次）
@@ -236,9 +250,9 @@ AI 智能体团队系统的后端。基于 [AgentScope Java] 的 ReAct 循环实
 
 ### 密钥加密存储
 
-- 模型预设的 API Key、讯飞语音识别的 APIKey/APISecret 与 AnySearch 的 API Key 在数据库中经 Windows DPAPI 加密存储（`dpapi:` 前缀标识，JNA 调用，启动时自动迁移存量明文），数据库文件或备份被拷走后密钥不可解
+- 模型预设的 API Key、讯飞语音识别的 APIKey/APISecret、AnySearch 的 API Key 与 QQ AppSecret、微信 bot_token 在数据库中经 Windows DPAPI 加密存储（`dpapi:` 前缀标识，JNA 调用，启动时自动迁移存量明文），数据库文件或备份被拷走后密钥不可解
 - 加密绑定当前 Windows 账户：直接把 `agent_team.db` 拷到其他账户/机器会因解密失败而显示为未配置，需重新填写；非 Windows 环境降级为明文存储
-- 密钥永不回传前端：`GET /api/model-presets`、`GET/PUT /api/settings/asr-stream` 与 `GET /api/settings/anysearch` 只返回 `hasKey` 等状态；更新时密钥留空表示保持不变（讯飞三项全部留空表示清除配置，AnySearch 走 `DELETE` 清除）
+- 密钥永不回传前端：`GET /api/model-presets`、`GET/PUT /api/settings/asr-stream`、`GET /api/settings/anysearch` 与 `GET /api/qq/status` 只返回 `hasKey` 等状态（QQ 状态中的凭证已脱敏 AppSecret）；更新时密钥留空表示保持不变（讯飞三项全部留空表示清除配置，AnySearch 走 `DELETE` 清除）
 
 ### 配置项
 
@@ -246,7 +260,9 @@ AI 智能体团队系统的后端。基于 [AgentScope Java] 的 ReAct 循环实
 | --- | --- | --- |
 | `spring.datasource.*` | `./data/agent_team.db` | SQLite 数据文件路径 |
 | `app.security.token` | 空（不校验） | 本地访问令牌，桌面壳自动注入 |
+| `app.language`（`app_settings`） | `zh` | 界面语言（zh/en），智能体的回复语言跟随此设置（桌面端设置页切换时自动同步） |
 | `app.workspace.root` | `./workspace` | 未在设置页自定义时的默认工作区目录 |
+| `app.background-task.log-dir` | `./data/bgtasks` | 后台任务输出日志目录（桌面端固定传 userData 的 data/bgtasks） |
 
 ## SSE 事件协议
 
@@ -271,6 +287,7 @@ AI 智能体团队系统的后端。基于 [AgentScope Java] 的 ReAct 循环实
 | `discussion_start` / `discussion_end` | 自由讨论开始 / 结束（按会话） |
 | `context_size` | 回合开始时推送本轮注入量（`chars` / `fixed` / `compressible` / `budget`），前端常驻上下文指示条 |
 | `compress_start` / `compress_end` | 上下文后台压缩开始 / 结束（`ok=false` 时附 `error` 最近一次失败原因），前端指示条转圈跟随全程、失败变红色叹号 |
+| `bgtask_end` | 后台任务终结（`conversationId` / `taskId` / `ok` / `stopped` / `exitCode`），自然退出后另有唤醒回合；前端任务胶囊据此刷新 |
 | `done` | 本轮全部回复结束；插话受理的发送请求只回执 `user_message` + `done`（带 `interjected: true`）即刻结束，前端据此跳过回合收尾 |
 
 编排协作可能跨会话进行（建群协作、总结回单聊），`reply_start` 起的所有事件都携带 `conversationId`，客户端应按它路由消息。
@@ -291,7 +308,7 @@ AI 智能体团队系统的后端。基于 [AgentScope Java] 的 ReAct 循环实
 | `/api/asr/stream` | 实时语音转写 WebSocket（桥接讯飞流式听写） |
 | `/api/wechat` | 微信 iLink 通道：连接状态（`GET /status`）、扫码登录（`POST /login` 发起、`GET /login/status` 轮询、`POST /login/verify` 配对码、`POST /login/cancel` 取消）、断开（`POST /disconnect`）、重置会话（`POST /reset`，旧会话归档、绑定迁移新会话）、通道设置（`GET/PUT /settings`） |
 | `/api/qq` | QQ 开放平台通道：状态（`GET /status`，含连接状态/机主/最近联系人）、凭证（`POST /credential`）、通道设置（`PUT /settings`）、扫码绑定（`POST /qr/start` / `POST /qr/poll`）、断开（`POST /disconnect`）、重置会话（`POST /reset`） |
-| `/api/settings` | 文件沙箱设置、实时语音识别配置（仅状态，不含密钥）、联网搜索 AnySearch 配置（`/anysearch`，GET/PUT/DELETE，仅回传 `hasKey`）、协作时长限制、上下文压缩（预算/开关）、浏览器自动化（`/browser`，无头开关 + 登录态持久化 + 域名白名单）、数据库快照导出 |
+| `/api/settings` | 数据与工作区（文件沙箱）设置、实时语音识别配置（仅状态，不含密钥）、联网搜索 AnySearch 配置（`/anysearch`，GET/PUT/DELETE，仅回传 `hasKey`）、协作时长限制、上下文压缩（预算/开关）、浏览器自动化（`/browser`，无头开关 + 登录态持久化 + 域名白名单）、数据库快照导出 |
 | `/api/logs` | 运行日志查询（按类型与时间范围分页） |
 
 ## 目录结构
@@ -312,6 +329,7 @@ src/main/java/com/guyu/agentteam/
 │   ├── qq/                      QQ 开放平台通道（扫码绑定/WSS 收发/机主边界/被动回复/富媒体上传/会话绑定）
 │   ├── AsrStreamService         实时语音识别配置与讯飞鉴权
 │   ├── AnySearchService         联网搜索配置（DPAPI 加密）与 AnySearch MCP 调用
+│   ├── OutboundProxyService     网络代理三模式（直接/跟随系统/手动）与统一动态 ProxySelector
 │   ├── AskUserService           提问工具问答链路（弹卡阻塞等答案/编排者代答/终止联动）
 │   ├── SkillService / SkillSupport  技能文件管理（frontmatter 解析/绑定/辅助文件清单）与三链路注入
 │   ├── orchestration/

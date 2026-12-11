@@ -42,6 +42,42 @@ public class OperationGrant {
     public static final String OP_MCP_SERVER_UPDATE = "mcp_server_update";
     public static final String OP_MCP_SERVER_DELETE = "mcp_server_delete";
 
+    /**
+     * opType 中文统称（运行日志与审批官输入共用一张表，避免两处映射口径分叉）。
+     * 动态 MCP 工具类型经 mcpName 解析服务器名（「MCP·服务器名」）；mcpName 返回 null 或
+     * 解析失败归为「MCP 工具（外部服务器）」。未知类型原样返回。
+     */
+    public static String typeName(String opType, java.util.function.UnaryOperator<String> mcpName) {
+        if (opType == null) {
+            return "未知操作";
+        }
+        return switch (opType) {
+            case OP_WRITE -> "写入文件";
+            case OP_EDIT -> "修改文件";
+            case OP_SHELL -> "执行终端命令";
+            case OP_BROWSER -> "打开网页";
+            case OP_COMPUTER -> "键鼠操控";
+            case OP_SKILL_INSTALL -> "安装技能";
+            case OP_SKILL_UPDATE -> "修改技能";
+            case OP_SKILL_DELETE -> "删除技能";
+            case OP_TASK_CREATE -> "创建定时任务";
+            case OP_TASK_UPDATE -> "修改定时任务";
+            case OP_TASK_DELETE -> "取消定时任务";
+            case OP_FILE_DELETE -> "删除文件";
+            case OP_MCP_SERVER_CREATE -> "接入 MCP 服务器";
+            case OP_MCP_SERVER_UPDATE -> "修改 MCP 服务器";
+            case OP_MCP_SERVER_DELETE -> "删除 MCP 服务器";
+            default -> {
+                if (opType.startsWith("mcp_")) {
+                    String id = opType.substring(4);
+                    String n = mcpName != null ? mcpName.apply(id) : null;
+                    yield n != null && !n.isBlank() ? "MCP·" + n : "MCP 工具（外部服务器）";
+                }
+                yield opType;
+            }
+        };
+    }
+
     public static final String DECISION_ONCE = "once";
     public static final String DECISION_CONVERSATION = "conversation";
     public static final String DECISION_DENY = "deny";

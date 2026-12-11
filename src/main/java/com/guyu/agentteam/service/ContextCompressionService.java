@@ -74,12 +74,14 @@ public class ContextCompressionService {
     private final ModelPresetRepository presets;
     private final AgentModelFactory modelFactory;
     private final AppLogService appLogs;
+    private final BuiltinAgentService builtinAgents;
     private final ObjectMapper mapper = Json.mapper();
 
     public ContextCompressionService(SettingsStore store, ConversationRepository conversations,
                                      MessageRepository messages, ConversationMemberRepository members,
                                      AgentRepository agents, ModelPresetRepository presets,
-                                     AgentModelFactory modelFactory, AppLogService appLogs) {
+                                     AgentModelFactory modelFactory, AppLogService appLogs,
+                                     BuiltinAgentService builtinAgents) {
         this.store = store;
         this.conversations = conversations;
         this.messages = messages;
@@ -88,6 +90,7 @@ public class ContextCompressionService {
         this.presets = presets;
         this.modelFactory = modelFactory;
         this.appLogs = appLogs;
+        this.builtinAgents = builtinAgents;
     }
 
     public record Settings(boolean enabled, int budgetChars) {
@@ -198,8 +201,21 @@ public class ContextCompressionService {
         }
         conv.setContextDigest(digest);
         conv.setDigestWatermark(overflow.get(overflow.size() - 1).getId());
+        // 压缩重写了注入内容，旧实测值失效：清空锚点回落估算口径，等下一次模型调用重新实测
+        conv.setLastContextTokens(null);
         conv.setUpdatedAt(System.currentTimeMillis());
         conversations.save(conv);
+        // 双写（传入实例 + 新查实体）：摘要调用可跨回合——压缩线程落库后，若下一回合已加载旧快照，
+        // 其回合末全行 save 会把刚写入的 v2 摘要/水位线整体回滚成 v1（压缩成果静默丢失、下轮重复
+        // 触发压缩）。与实测锚点/图片已阅清锚同一惯例；digest 未变（同实例已含 v2）时跳过多余写
+        Conversation fresh = conversations.findById(conv.getId()).orElse(null);
+        if (fresh != null && !digest.equals(fresh.getContextDigest())) {
+            fresh.setContextDigest(digest);
+            fresh.setDigestWatermark(overflow.get(overflow.size() - 1).getId());
+            fresh.setLastContextTokens(null);
+            fresh.setUpdatedAt(System.currentTimeMillis());
+            conversations.save(fresh);
+        }
         lastCompactErrors.remove(conv.getId());
         appLogs.record(AppLog.TYPE_COMPACT, conv.getId(), modelOwner.getId(),
                 "上下文已压缩：" + overflow.size() + " 条消息滚入摘要（摘要 " + digest.length() + " 字），"
@@ -243,8 +259,9 @@ public class ContextCompressionService {
     }
 
     /** 回合成功结束后调用：把会话内所有未阅的图片附件标记为已阅，后续轮次不再注入视觉块 */
-    public void markImagesConsumed(String conversationId) {
-        for (Message m : messages.findWithAttachmentsByConversationId(conversationId)) {
+    public void markImagesConsumed(Conversation conv) {
+        boolean consumedAny = false;
+        for (Message m : messages.findWithAttachmentsByConversationId(conv.getId())) {
             List<Json.Attachment> atts = Json.readAttachments(m.getAttachments());
             if (atts.isEmpty()) {
                 continue;
@@ -262,6 +279,19 @@ public class ContextCompressionService {
             if (changed) {
                 m.setAttachments(Json.writeAttachments(updated));
                 messages.save(m);
+                consumedAny = true;
+            }
+        }
+        // 图片消费让下一轮注入缩水（视觉块不再重放）：实测锚点随之失效——锚点是带图轮的实测，
+        // 估算形状已无图，max(估算, 锚点) 会拿旧实测配新形状，把图片开销摊进 sys/tools 分项
+        // （msgs 段虚低）。与压缩成功/清空会话同一先例：注入内容缩水即清锚点回落估算，下轮重测。
+        // 双写（传入实例 + 新查实体）：回合级代码持有旧实例，只写一边会被另一边的全行 save 覆盖
+        if (consumedAny && conv.getLastContextTokens() != null) {
+            conv.setLastContextTokens(null);
+            Conversation c = conversations.findById(conv.getId()).orElse(null);
+            if (c != null) {
+                c.setLastContextTokens(null);
+                conversations.save(c);
             }
         }
     }
@@ -274,10 +304,15 @@ public class ContextCompressionService {
             input.append("【已有摘要（早期历史）】\n").append(oldDigest).append("\n\n");
         }
         input.append("【新增对话记录（较旧的一段）】\n").append(renderTranscript(conv.getId(), overflow));
+        // 摘要模型：内置「会话压缩器」pin 了专用模型则用之（合成实例），未 pin 用当轮回复智能体的模型（原口径）
+        Optional<ModelPreset> pinned = builtinAgents.pinnedPreset(BuiltinAgentCatalog.CONTEXT_COMPACTOR);
+        Agent summarySource = pinned.isEmpty() ? modelOwner
+                : BuiltinAgentCatalog.syntheticAgent(BuiltinAgentCatalog.of(BuiltinAgentCatalog.CONTEXT_COMPACTOR));
+        ModelPreset summaryUse = pinned.orElse(preset);
         try (ReActAgent summarizer = ReActAgent.builder()
                 .name("context-summarizer")
-                .sysPrompt(COMPACTION_PROMPT)
-                .model(modelFactory.create(modelOwner, preset))
+                .sysPrompt(BuiltinAgentCatalog.CONTEXT_COMPACTOR_PROMPT)
+                .model(modelFactory.create(summarySource, summaryUse))
                 .modelExecutionConfig(ConversationStreamSupport.modelCallExecutionConfig())
                 .build()) {
             // 纯文本调用，不走结构化输出：部分服务商/推理模型对「工具式结构化返回」支持不稳，
@@ -321,21 +356,6 @@ public class ContextCompressionService {
         }
         return t;
     }
-
-    private static final String COMPACTION_PROMPT = """
-            你是会话记录压缩器。你会收到一段聊天记录（可能还附有一份早期历史的旧摘要），\
-            请把它们合并压缩成一份完整的摘要，供智能体作为该会话早期上下文使用。
-
-            要求：
-            1. 每条要点必须保留发言人（如「用户」「张三」），群聊里成员的发言绝不能混淆归属。
-            2. 必须保留：用户的目标与偏好、已做出的决定、承诺要做的事、提到的文件路径与关键数据、
-               未完成的任务和待决问题、与图片相关的关键结论。
-            3. 区分「说过」与「做过」：发言可能附带「（实际执行：…）」标注，这是系统核实的执行凭证，\
-               摘要必须如实保留（谁执行了什么）；没有标注的完成式表述只是口头自述，摘要里不得写成已完成。
-            4. 舍弃：寒暄、重复表述、与任务无关的闲聊。
-            5. 按主题或时间顺序组织，直接输出摘要正文（可用短行/短列表），不要添加评论或解释，
-               不要用代码块包裹，不要输出摘要以外的任何内容。
-            """;
 
     /** 消息列表转纯文本记录（署名 + 附件注记），供压缩模型阅读 */
     private String renderTranscript(String conversationId, List<Message> msgs) {

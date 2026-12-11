@@ -144,7 +144,7 @@ public class OpApprovalService {
                 reviewEnd(trail, emitter, agent, conversationId, opType, target,
                         v.allowed(), v.reason(), costText);
                 appLogs.record(AppLog.TYPE_SMART_REVIEW, conversationId, agent.getId(),
-                        (v.allowed() ? "「审批官放行」" : "「审批官拒绝」") + summary
+                        (v.allowed() ? "「工具审批器放行」" : "「工具审批器拒绝」") + summary
                                 + "（" + v.reason() + costNote + "）");
                 if (!v.allowed()) {
                     roundStats.denied(conversationId);
@@ -152,9 +152,9 @@ public class OpApprovalService {
                 return v.allowed();
             }
             reviewEnd(trail, emitter, agent, conversationId, opType, target,
-                    null, "审批官拿不准或裁决不可用，转交用户判断", costText);
+                    null, "工具审批器拿不准或裁决不可用，转交用户判断", costText);
             appLogs.record(AppLog.TYPE_SMART_REVIEW, conversationId, agent.getId(),
-                    "「审批官转用户」" + summary + "（拿不准或裁决不可用" + costNote + "）");
+                    "「工具审批器转用户」" + summary + "（拿不准或裁决不可用" + costNote + "）");
         }
         if (backgroundRound) {
             // 外部 MCP 服务器能力是任意远程动作、可能不可逆：后台轮无人看卡，一律不自动放行
@@ -164,15 +164,13 @@ public class OpApprovalService {
                 roundStats.denied(conversationId);
                 return false;
             }
-            boolean allowed = switch (opType) {
+            // 显式穷举可后台放行的类型：键鼠操控真实物理屏幕、未知类型不在后台放行之列，
+            // 一律拒绝——不再落 default 误套「写入」策略，opType=null 也不会 NPE
+            boolean allowed = switch (opType == null ? "" : opType) {
+                case OperationGrant.OP_WRITE, OperationGrant.OP_EDIT -> autoWriteAllowed;
                 case OperationGrant.OP_SHELL -> autoShellAllowed;
                 case OperationGrant.OP_BROWSER -> autoBrowserAllowed;
-                // 技能库/定时任务/删文件不在后台自动放行之列：卡片无人看时一律拒绝（不可逆操作应有人在卡片前）
-                case OperationGrant.OP_SKILL_INSTALL, OperationGrant.OP_SKILL_UPDATE,
-                        OperationGrant.OP_SKILL_DELETE, OperationGrant.OP_TASK_CREATE,
-                        OperationGrant.OP_TASK_UPDATE, OperationGrant.OP_TASK_DELETE,
-                        OperationGrant.OP_FILE_DELETE -> false;
-                default -> autoWriteAllowed;
+                default -> false;
             };
             appLogs.record(AppLog.TYPE_OP_DECISION, conversationId, agent.getId(),
                     allowed ? "「后台自动放行」" + summary : "「后台未授权拒绝」" + summary
@@ -423,27 +421,8 @@ public class OpApprovalService {
 
     /** opType 中文名（运行日志用；前端展示文案由 i18n 负责）；MCP 动态类型翻译成「MCP·服务器名」 */
     private String opTypeName(String opType) {
-        return switch (opType) {
-            case OperationGrant.OP_WRITE -> "写入文件";
-            case OperationGrant.OP_EDIT -> "修改文件";
-            case OperationGrant.OP_SHELL -> "执行终端命令";
-            case OperationGrant.OP_BROWSER -> "打开网页";
-            case OperationGrant.OP_COMPUTER -> "键鼠操控";
-            case OperationGrant.OP_SKILL_INSTALL -> "安装技能";
-            case OperationGrant.OP_SKILL_UPDATE -> "修改技能";
-            case OperationGrant.OP_SKILL_DELETE -> "删除技能";
-            case OperationGrant.OP_TASK_CREATE -> "创建定时任务";
-            case OperationGrant.OP_TASK_UPDATE -> "修改定时任务";
-            case OperationGrant.OP_TASK_DELETE -> "取消定时任务";
-            case OperationGrant.OP_FILE_DELETE -> "删除文件";
-            case OperationGrant.OP_MCP_SERVER_CREATE -> "接入 MCP 服务器";
-            case OperationGrant.OP_MCP_SERVER_UPDATE -> "修改 MCP 服务器";
-            case OperationGrant.OP_MCP_SERVER_DELETE -> "删除 MCP 服务器";
-            default -> isKnownMcpOp(opType)
-                    ? "MCP·" + mcpServers.findById(opType.substring(4))
-                            .map(s -> s.getName()).orElse(opType.substring(4))
-                    : opType;
-        };
+        return OperationGrant.typeName(opType,
+                id -> mcpServers.findById(id).map(s -> s.getName()).orElse(null));
     }
 
     private static String labelOf(String decision) {

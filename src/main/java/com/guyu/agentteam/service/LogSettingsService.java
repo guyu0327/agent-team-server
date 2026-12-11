@@ -17,9 +17,13 @@ import java.util.List;
 public class LogSettingsService {
 
     private static final String KEY = "log.collect";
+    /** 采集设置缓存有效期：record() 每条日志都会问一次（高频路径），短 TTL + 保存即刷即可 */
+    private static final long CACHE_TTL_MS = 5000;
 
     private final SettingsStore store;
     private final ObjectMapper mapper = Json.mapper();
+    private volatile LogCollectSettings cache;
+    private volatile long cacheAt;
 
     public LogSettingsService(SettingsStore store) {
         this.store = store;
@@ -39,23 +43,35 @@ public class LogSettingsService {
     }
 
     public LogCollectSettings load() {
+        LogCollectSettings cached = cache;
+        if (cached != null && System.currentTimeMillis() - cacheAt < CACHE_TTL_MS) {
+            return cached;
+        }
         String json = store.read(KEY);
+        LogCollectSettings parsed;
         if (json == null) {
-            return LogCollectSettings.defaults();
+            parsed = LogCollectSettings.defaults();
+        } else {
+            try {
+                LogCollectSettings raw = mapper.readValue(json, LogCollectSettings.class);
+                List<String> types = raw.types() == null ? List.of() : raw.types();
+                parsed = new LogCollectSettings(raw.enabled(), types);
+            } catch (Exception e) {
+                parsed = LogCollectSettings.defaults();
+            }
         }
-        try {
-            LogCollectSettings raw = mapper.readValue(json, LogCollectSettings.class);
-            List<String> types = raw.types() == null ? List.of() : raw.types();
-            return new LogCollectSettings(raw.enabled(), types);
-        } catch (Exception e) {
-            return LogCollectSettings.defaults();
-        }
+        cache = parsed;
+        cacheAt = System.currentTimeMillis();
+        return parsed;
     }
 
     public LogCollectSettings save(boolean enabled, List<String> types) {
         LogCollectSettings next = new LogCollectSettings(enabled,
                 types == null ? List.of() : List.copyOf(new ArrayList<>(types)));
         persist(next);
+        // 保存即刷缓存：设置页改动立即生效，不等 TTL
+        cache = next;
+        cacheAt = System.currentTimeMillis();
         return next;
     }
 

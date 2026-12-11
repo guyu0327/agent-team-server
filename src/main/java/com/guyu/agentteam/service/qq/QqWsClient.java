@@ -1,5 +1,6 @@
 package com.guyu.agentteam.service.qq;
 
+import com.guyu.agentteam.service.OutboundProxyService;
 import com.guyu.agentteam.common.Json;
 import tools.jackson.databind.JsonNode;
 
@@ -37,6 +38,7 @@ public class QqWsClient implements WebSocket.Listener {
 
     private final HttpClient http = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
+            .proxy(OutboundProxyService.selector())
             .build();
     private final Supplier<String> tokenSupplier;
     private final DispatchListener dispatchListener;
@@ -50,6 +52,8 @@ public class QqWsClient implements WebSocket.Listener {
     private volatile boolean connected;
     private volatile long heartbeatIntervalMs = 30_000;
     private volatile long lastSeq = -1;
+    /** 最近一次收到心跳 ACK（op11）的时刻：看门狗据此判定半开连接并主动重连 */
+    private volatile long lastAckAt;
     private String sessionId;
     /** 已发 Resume 但尚未收到 RESUMED：期间再断说明会话已失效，重连须改走 Identify */
     private boolean resumePending;
@@ -142,6 +146,15 @@ public class QqWsClient implements WebSocket.Listener {
 
     @Override
     public void onOpen(WebSocket webSocket) {
+        // stop() 与在途握手的竞态：stop 只能关已建立的 ws，这里补一道——回调到了但已要求停止，
+        // 直接 abort，不让僵尸连接完成 Identify/心跳后继续收消息跑智能体轮
+        if (!running) {
+            try {
+                webSocket.abort();
+            } catch (Exception ignored) {
+            }
+            return;
+        }
         ws = webSocket;
         textBuf.setLength(0);
         webSocket.request(1);
@@ -149,6 +162,11 @@ public class QqWsClient implements WebSocket.Listener {
 
     @Override
     public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
+        if (!running) {
+            // 僵尸连接兜底：停止后到达的消息不再分发
+            webSocket.request(1);
+            return null;
+        }
         textBuf.append(data);
         if (last) {
             String full = textBuf.toString();
@@ -210,9 +228,7 @@ public class QqWsClient implements WebSocket.Listener {
                     dispatchListener.onDispatch(t, d);
                 }
             }
-            case 11 -> {
-                // Heartbeat ACK
-            }
+            case 11 -> lastAckAt = System.currentTimeMillis(); // Heartbeat ACK
             default -> {
                 // op9（Invalid Session）等：交给随后的 close 走重连
             }
@@ -233,15 +249,28 @@ public class QqWsClient implements WebSocket.Listener {
 
     private void startHeartbeat() {
         stopHeartbeat();
+        lastAckAt = System.currentTimeMillis();
         heartbeat = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "qq-ws-heartbeat");
             t.setDaemon(true);
             return t;
         });
         heartbeat.scheduleAtFixedRate(() -> {
-            if (ws != null) {
-                send("{\"op\":1,\"d\":" + (lastSeq >= 0 ? lastSeq : "null") + "}");
+            WebSocket w = ws;
+            if (w == null) {
+                return;
             }
+            // ACK 看门狗：连续两个周期没收到 op11（NAT 静默掉线等半开连接）就主动 abort 走重连——
+            // 否则 TCP 写缓冲不报错、isConnected 恒为真，消息收不到也不重连，一挂十几分钟
+            long now = System.currentTimeMillis();
+            if (lastAckAt > 0 && now - lastAckAt > heartbeatIntervalMs * 2 + 2000L) {
+                try {
+                    w.abort();
+                } catch (Exception ignored) {
+                }
+                return;
+            }
+            send("{\"op\":1,\"d\":" + (lastSeq >= 0 ? lastSeq : "null") + "}");
         }, heartbeatIntervalMs, heartbeatIntervalMs, TimeUnit.MILLISECONDS);
     }
 

@@ -5,6 +5,7 @@ import com.guyu.agentteam.common.SecretCipher;
 import com.guyu.agentteam.common.Str;
 import com.guyu.agentteam.dto.AnySearchConfigDto;
 import com.guyu.agentteam.dto.AnySearchStatusDto;
+import com.guyu.agentteam.service.tool.ToolResultText;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -28,10 +29,11 @@ public class AnySearchService {
 
     private static final ObjectMapper MAPPER = Json.mapper();
 
-    /** 独立客户端：必须跟随重定向（AbstractImageAdapter 的共享客户端未开，不能复用） */
+    /** 独立客户端：必须跟随重定向（AbstractImageAdapter 的共享客户端未开，不能复用）；出站自动跟随系统代理（OutboundProxyService） */
     private static final HttpClient CLIENT = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
             .followRedirects(HttpClient.Redirect.NORMAL)
+            .proxy(OutboundProxyService.selector())
             .build();
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(30);
 
@@ -123,7 +125,6 @@ public class AnySearchService {
     }
 
     private static String snippet(String body) {
-        if (body == null) return "";
-        return body.length() > 500 ? body.substring(0, 500) + "…" : body;
+        return ToolResultText.ellipsis(body, 500);
     }
 }

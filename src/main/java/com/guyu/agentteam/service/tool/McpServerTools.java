@@ -207,6 +207,14 @@ public class McpServerTools {
             }
             String newNote = usageNote != null ? usageNote.strip() : cur.usageNote();
             boolean en = enabled != null ? enabled : cur.enabled();
+            // 批准前先校验完整性（与 validateUpsert 同口径）：transport 切换漏带必要参数时，
+            // 卡片会显示「命令：null」、用户批准后才在校验处失败——白白消耗一次审批
+            if (stdio && (cmd == null || cmd.isBlank())) {
+                return ToolResultText.fail("传输类型切换为 stdio 但未提供 command，修改未提交；请补上启动命令后再试");
+            }
+            if (!stdio && (u == null || u.isBlank())) {
+                return ToolResultText.fail("传输类型切换为 " + t + " 但未提供 url，修改未提交；请补上地址后再试");
+            }
             StringBuilder detail = new StringBuilder("修改 MCP 服务器「").append(cur.name()).append("」（ID: ")
                     .append(cur.id()).append("）\n新配置：").append(t).append(" | ")
                     .append(stdio ? "命令：" + (cmd + " " + String.join(" ", newArgs)).strip() : "地址：" + u)

@@ -5,6 +5,7 @@ import com.guyu.agentteam.common.ApiException;
 import com.guyu.agentteam.common.CurrentUser;
 import com.guyu.agentteam.common.Ids;
 import com.guyu.agentteam.common.Json;
+import com.guyu.agentteam.common.SecretCipher;
 import com.guyu.agentteam.common.Str;
 import com.guyu.agentteam.dto.MessageDto;
 import com.guyu.agentteam.entity.Agent;
@@ -173,7 +174,12 @@ public class WechatChannelService {
         }
         try {
             BotCredential c = MAPPER.readValue(raw, BotCredential.class);
-            return Str.isBlank(c.token()) ? null : c;
+            // token 经 SecretCipher 加密落库（存量明文无前缀自动兼容）；解密失败按未配置处理
+            String token = SecretCipher.decrypt(c.token());
+            if (Str.isBlank(token)) {
+                return null;
+            }
+            return new BotCredential(token, c.botId(), c.baseUrl(), c.ownerUserId(), c.savedAt());
         } catch (Exception e) {
             return null;
         }
@@ -184,7 +190,10 @@ public class WechatChannelService {
         if (c == null) {
             settings.write(BOT_KEY, "");
         } else {
-            settings.write(BOT_KEY, MAPPER.writeValueAsString(c));
+            // token 加密落库；内存中的 credential 保持明文供 API 调用
+            BotCredential stored = new BotCredential(SecretCipher.encrypt(c.token()), c.botId(), c.baseUrl(),
+                    c.ownerUserId(), c.savedAt());
+            settings.write(BOT_KEY, MAPPER.writeValueAsString(stored));
         }
     }
 

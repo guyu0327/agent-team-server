@@ -37,6 +37,10 @@ public class RoundStatsService {
 
     private final Map<String, Counter> active = new ConcurrentHashMap<>();
 
+    /** 会话别名 → 主会话：编排协作建群后，群侧的工具/审批计数按别名归并到发起会话，
+     *  begin/finish 仍只挂主会话（active 查无此轮会把整轮统计静默丢成 0） */
+    private final Map<String, String> aliases = new ConcurrentHashMap<>();
+
     public RoundStatsService(RoundStatsRepository stats, MessageRepository messages) {
         this.stats = stats;
         this.messages = messages;
@@ -49,9 +53,31 @@ public class RoundStatsService {
         }
     }
 
+    /** 登记会话别名：协作期间项目群 id 的计数归并到发起会话；finish 时随主会话一并清理 */
+    public void alias(String conversationId, String mainId) {
+        if (conversationId != null && mainId != null && !conversationId.equals(mainId)) {
+            aliases.put(conversationId, mainId);
+        }
+    }
+
+    /** 查计数器：本会话无进行中的统计时按别名回落到主会话 */
+    private Counter counterOf(String conversationId) {
+        if (conversationId == null) {
+            return null;
+        }
+        Counter c = active.get(conversationId);
+        if (c == null) {
+            String main = aliases.get(conversationId);
+            if (main != null) {
+                c = active.get(main);
+            }
+        }
+        return c;
+    }
+
     /** 记一次工具调用完成（成败都算） */
     public void tool(String conversationId) {
-        Counter c = conversationId == null ? null : active.get(conversationId);
+        Counter c = counterOf(conversationId);
         if (c != null) {
             c.tools.incrementAndGet();
         }
@@ -59,7 +85,7 @@ public class RoundStatsService {
 
     /** 记一次审批被拒（用户拒绝 / 超时拒绝 / 后台未授权拒绝） */
     public void denied(String conversationId) {
-        Counter c = conversationId == null ? null : active.get(conversationId);
+        Counter c = counterOf(conversationId);
         if (c != null) {
             c.denied.incrementAndGet();
         }
@@ -74,6 +100,8 @@ public class RoundStatsService {
         if (c == null) {
             return null;
         }
+        // 本轮登记的会话别名（协作项目群）随收尾一并清理，别名表不跨轮残留
+        aliases.values().removeIf(conversationId::equals);
         try {
             long duration = System.currentTimeMillis() - c.startAt;
             RoundStats row = new RoundStats();

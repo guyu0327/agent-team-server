@@ -1,11 +1,13 @@
 package com.guyu.agentteam.service.qq;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.guyu.agentteam.service.OutboundProxyService;
 import com.guyu.agentteam.common.ApiException;
 import com.guyu.agentteam.common.CurrentUser;
 import com.guyu.agentteam.common.Ids;
 import com.guyu.agentteam.common.Images;
 import com.guyu.agentteam.common.Json;
+import com.guyu.agentteam.common.SecretCipher;
 import com.guyu.agentteam.common.Str;
 import com.guyu.agentteam.dto.MessageDto;
 import com.guyu.agentteam.entity.Agent;
@@ -145,6 +147,7 @@ public class QqChannelService {
 
     private final HttpClient http = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
+            .proxy(OutboundProxyService.selector())
             .build();
 
     private volatile QqCredential credential;
@@ -246,7 +249,12 @@ public class QqChannelService {
         }
         try {
             QqCredential c = MAPPER.readValue(raw, QqCredential.class);
-            return Str.isBlank(c.appId()) || Str.isBlank(c.appSecret()) ? null : c;
+            // AppSecret 经 SecretCipher 加密落库（存量明文无前缀自动兼容）；解密失败按未配置处理
+            String secret = SecretCipher.decrypt(c.appSecret());
+            if (Str.isBlank(c.appId()) || Str.isBlank(secret)) {
+                return null;
+            }
+            return new QqCredential(c.appId(), secret, c.savedAt(), c.ownerOpenid());
         } catch (Exception e) {
             return null;
         }
@@ -266,7 +274,9 @@ public class QqChannelService {
         QqCredential cred = new QqCredential(id, secret,
                 LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")), owner);
         credential = cred;
-        settings.write(CREDENTIAL_KEY, MAPPER.writeValueAsString(cred));
+        // AppSecret 加密落库（内存中的 credential 保持明文供 API 调用）
+        QqCredential stored = new QqCredential(id, SecretCipher.encrypt(secret), cred.savedAt(), owner);
+        settings.write(CREDENTIAL_KEY, MAPPER.writeValueAsString(stored));
         stopWs();
         ensureSupervisor();
         chanLog("QQ 凭证已保存并连接（AppID " + id + (owner != null ? "，机主 " + shortId(owner) : "，未记录机主（需扫码绑定），所有人暂无法操作本机") + "）");
@@ -291,7 +301,10 @@ public class QqChannelService {
 
     public Status status() {
         QqWsClient c = wsClient;
-        return new Status(c != null && c.isConnected(), loadSettings().enabled(), credential, loadSettings(),
+        // AppSecret 不回传前端：脱敏为空串（保存走 saveCredential 全量重存，扫码填充走登录轮询接口）
+        QqCredential safe = credential == null ? null
+                : new QqCredential(credential.appId(), "", credential.savedAt(), credential.ownerOpenid());
+        return new Status(c != null && c.isConnected(), loadSettings().enabled(), safe, loadSettings(),
                 loadSeenPeers());
     }
 
@@ -707,12 +720,18 @@ public class QqChannelService {
             if (!"image".equals(att.contentType())) {
                 continue;
             }
-            byte[] data = download(att.url());
-            String name = "QQ图片_" + stamp + (i++ > 0 ? "_" + i : "") + extOf(data);
-            Path target = dir.resolve(stamp + "_" + name);
-            Files.write(target, data);
-            grants.add(new ConversationFileGrant(conv.getId(), target.toString(),
-                    ConversationFileGrant.TYPE_IMAGE, name, System.currentTimeMillis()));
+            // 逐张降级：单张下载/落盘失败不拖垮整批——已成功的照常授权使用；
+            // 否则中途一张超时会丢掉全部图片授权、已落盘的文件还成孤儿
+            try {
+                byte[] data = download(att.url());
+                String name = "QQ图片_" + stamp + (i++ > 0 ? "_" + i : "") + extOf(data);
+                Path target = dir.resolve(stamp + "_" + name);
+                Files.write(target, data);
+                grants.add(new ConversationFileGrant(conv.getId(), target.toString(),
+                        ConversationFileGrant.TYPE_IMAGE, name, System.currentTimeMillis()));
+            } catch (Exception e) {
+                logQq(conv.getId(), "QQ 图片下载失败，本张已跳过：" + truncate(String.valueOf(e), 120));
+            }
         }
         return grants;
     }
@@ -754,6 +773,9 @@ public class QqChannelService {
 
         Pusher(ReplyTarget reply) {
             this.reply = reply;
+            // 平台额度按 msg_id 计（5 条/5 分钟），触发前的失败提示等已通过 sendReply 记进
+            // replySeq——这里继承已用额度，避免独立从 0 计数、发出第 6 条被平台静默拒收
+            this.sent = replySeq.getOrDefault(reply.msgId(), 0);
         }
 
         void drain(Conversation conv, Message userMsg) {
@@ -912,7 +934,10 @@ public class QqChannelService {
                 return false;
             }
             while (seenIds.size() > SEEN_CAP) {
-                seenIds.remove(seenIds.iterator().next());
+                String evicted = seenIds.iterator().next();
+                seenIds.remove(evicted);
+                // 回复序号与入站去重同源淘汰：replySeq 不清会只增不减（长期运行缓慢泄漏）
+                replySeq.remove(evicted);
             }
             return true;
         }

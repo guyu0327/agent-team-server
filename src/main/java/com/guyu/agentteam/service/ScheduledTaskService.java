@@ -23,7 +23,6 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import tools.jackson.databind.ObjectMapper;
 import jakarta.annotation.PreDestroy;
 import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.data.domain.PageRequest;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
@@ -40,6 +39,7 @@ import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledFuture;
@@ -105,6 +105,8 @@ public class ScheduledTaskService {
         this.tx = tx;
         scheduler.setPoolSize(1);
         scheduler.setThreadNamePrefix("sched-task-");
+        // 守护线程：收尾排期的 future 可能排到很远（如日任务次日），非守护会吊住 JVM 退出（单测 surefire 实测）
+        scheduler.setDaemon(true);
         scheduler.initialize();
     }
 
@@ -356,12 +358,21 @@ public class ScheduledTaskService {
         conversations.save(archive);
         members.save(new ConversationMember(archive.getId(), t.getAgentId(), now));
         messages.moveTaskMessages(t.getConversationId(), archive.getId(), t.getId());
-        // 原线程的预览可能指向被移走的消息，改指向剩余最新一条
-        conversations.findById(t.getConversationId()).ifPresent(thread -> {
-            List<Message> remaining = messages.findByConversationIdOrderByCreatedAtDesc(
-                    thread.getId(), PageRequest.of(0, 1));
-            thread.setLastMessage(remaining.isEmpty() ? "" : remaining.get(0).getContent());
-            thread.setLastMessageAt(remaining.isEmpty() ? null : remaining.get(0).getCreatedAt());
+        // 原线程的预览可能指向被移走的消息，按消息区总览口径重指（只认带任务归属的）
+        refreshTaskThreadPreview(t.getConversationId(), now);
+    }
+
+    /**
+     * 任务线程预览重指：与消息区总览同口径，只认带任务归属的消息，没有就清空。
+     * 无主的漏标消息（如旧版错误提示）对任务页永远不可见，预览若指向它们会出现
+     * 「列表显示回复失败、点进任务却空白」的自相矛盾观感。
+     */
+    private void refreshTaskThreadPreview(String threadId, long now) {
+        conversations.findById(threadId).ifPresent(thread -> {
+            Optional<Message> latest =
+                    messages.findTopByConversationIdAndTaskIdIsNotNullOrderByCreatedAtDescIdDesc(threadId);
+            thread.setLastMessage(latest.map(Message::getContent).orElse(""));
+            thread.setLastMessageAt(latest.map(Message::getCreatedAt).orElse(null));
             thread.setUpdatedAt(now);
             conversations.save(thread);
         });
@@ -411,15 +422,8 @@ public class ScheduledTaskService {
         messages.reassignMessagesToTask(archive.getId(), dto.conversationId(), dto.id(), dto.name());
         members.findByConversationIdOrderByCreatedAtAsc(archive.getId()).forEach(members::delete);
         conversations.delete(archive);
-        // 线程预览改指向最新一条（含搬回的消息）
-        conversations.findById(dto.conversationId()).ifPresent(thread -> {
-            List<Message> latest = messages.findByConversationIdOrderByCreatedAtDesc(
-                    thread.getId(), PageRequest.of(0, 1));
-            thread.setLastMessage(latest.isEmpty() ? "" : latest.get(0).getContent());
-            thread.setLastMessageAt(latest.isEmpty() ? null : latest.get(0).getCreatedAt());
-            thread.setUpdatedAt(now);
-            conversations.save(thread);
-        });
+        // 线程预览改指向最新一条带任务归属的消息（含搬回的），与消息区总览同口径
+        refreshTaskThreadPreview(dto.conversationId(), now);
         appLogs.record(AppLog.TYPE_TASK, dto.conversationId(), dto.agentId(),
                 "从历史归档恢复定时任务「" + dto.name() + "」");
         return dto;
@@ -626,8 +630,8 @@ public class ScheduledTaskService {
         return true;
     }
 
-    /** 触发时以 DB 最新状态为准，避免持有过期快照 */
-    private void runSafely(String taskId) {
+    /** 触发时以 DB 最新状态为准，避免持有过期快照（包私有以便单测直接驱动触发） */
+    void runSafely(String taskId) {
         futures.remove(taskId);
         ScheduledTask t = tasks.findById(taskId).orElse(null);
         if (t == null || !ScheduledTask.STATUS_ACTIVE.equals(t.getStatus())) {
@@ -639,30 +643,35 @@ public class ScheduledTaskService {
         } catch (Exception e) {
             appLogs.record(AppLog.TYPE_ERROR, t.getConversationId(), t.getAgentId(),
                     "定时任务「" + t.getName() + "」触发失败：" + ConversationStreamSupport.errorDetail(e));
-            if (ScheduledTask.KIND_ONCE.equals(t.getKind())) {
-                t.setStatus(ScheduledTask.STATUS_DONE);
-                saveIfPresent(t);
+            // 失败收尾同样重读最新行：触发期间用户并发的暂停/改配置不被旧快照整行覆盖
+            ScheduledTask cur = tasks.findById(taskId).orElse(null);
+            if (cur == null) {
+                return;
+            }
+            if (ScheduledTask.KIND_ONCE.equals(cur.getKind())) {
+                cur.setStatus(ScheduledTask.STATUS_DONE);
+                saveIfPresent(cur);
                 return;
             }
             // 连续失败太多次（如配置坏掉的周期任务每分钟炸一次）：自动暂停止损，
             // 避免一天上千条失败日志刷爆保留区；用户修复配置后手动恢复
             if (failCounts.merge(taskId, 1, Integer::sum) >= MAX_CONSECUTIVE_FAILS) {
                 failCounts.remove(taskId);
-                t.setStatus(ScheduledTask.STATUS_PAUSED);
-                t.setNextRunAt(null);
+                cur.setStatus(ScheduledTask.STATUS_PAUSED);
+                cur.setNextRunAt(null);
                 cancelFuture(taskId);
-                if (!saveIfPresent(t)) {
+                if (!saveIfPresent(cur)) {
                     return;
                 }
-                appLogs.record(AppLog.TYPE_TASK, t.getConversationId(), t.getAgentId(),
-                        "定时任务「" + t.getName() + "」连续 " + MAX_CONSECUTIVE_FAILS + " 次触发失败，已自动暂停；请检查任务内容/时间配置后手动恢复");
+                appLogs.record(AppLog.TYPE_TASK, cur.getConversationId(), cur.getAgentId(),
+                        "定时任务「" + cur.getName() + "」连续 " + MAX_CONSECUTIVE_FAILS + " 次触发失败，已自动暂停；请检查任务内容/时间配置后手动恢复");
                 return;
             }
-            t.setNextRunAt(System.currentTimeMillis() + POSTPONE_MS);
-            if (!saveIfPresent(t)) {
+            cur.setNextRunAt(System.currentTimeMillis() + POSTPONE_MS);
+            if (!saveIfPresent(cur)) {
                 return;
             }
-            schedule(t);
+            schedule(cur);
         }
     }
 
@@ -706,16 +715,24 @@ public class ScheduledTaskService {
         // 临界段同一事务：消息落库与排期推进分离时，中间失败会让周期任务排期未推进而立刻再触发
         tx.executeWithoutResult(status -> {
             messages.save(m);
-            t.setLastRunAt(now);
-            if (ScheduledTask.KIND_ONCE.equals(t.getKind())) {
-                t.setStatus(ScheduledTask.STATUS_DONE);
-            } else {
-                t.setNextRunAt(computeNext(t, now));
+            // 触发瞬间用户可能并发暂停/改配置：重读最新行、只更新触发相关字段——
+            // 直接 save(读出时的快照) 会把并发修改整行覆盖回旧值（如暂停被复活）
+            ScheduledTask fresh = tasks.findById(t.getId()).orElse(null);
+            if (fresh == null) {
+                // 触发瞬间被并发删除：消息已落库，任务就此收场
+                saved.set(false);
+                return;
             }
-            saved.set(saveIfPresent(t));
+            fresh.setLastRunAt(now);
+            if (ScheduledTask.KIND_ONCE.equals(fresh.getKind())) {
+                fresh.setStatus(ScheduledTask.STATUS_DONE);
+            } else {
+                fresh.setNextRunAt(computeNext(fresh, now));
+            }
+            saved.set(saveIfPresent(fresh));
             if (saved.get()) {
-                appLogs.record(AppLog.TYPE_TASK, conv.getId(), t.getAgentId(),
-                        "定时任务「" + t.getName() + "」触发" + (catchUp ? "（错过补发）" : ""));
+                appLogs.record(AppLog.TYPE_TASK, conv.getId(), fresh.getAgentId(),
+                        "定时任务「" + fresh.getName() + "」触发" + (catchUp ? "（错过补发）" : ""));
             }
         });
         if (!saved.get()) {
@@ -723,14 +740,24 @@ public class ScheduledTaskService {
         }
         if (stream != null && !stream.stream(new ConversationStreamSupport.Broadcast(conv.getId()), conv, m)) {
             // 极小竞态：忙闲检查后仍撞上新开轮（开轮为 putIfAbsent 原子占位）——顺延一分钟重触发
-            t.setNextRunAt(System.currentTimeMillis() + POSTPONE_MS);
-            if (saveIfPresent(t)) {
-                schedule(t);
+            ScheduledTask fresh = tasks.findById(t.getId()).orElse(null);
+            if (fresh != null) {
+                fresh.setNextRunAt(System.currentTimeMillis() + POSTPONE_MS);
+                if (saveIfPresent(fresh)) {
+                    schedule(fresh);
+                }
             }
             appLogs.record(AppLog.TYPE_TASK, conv.getId(), t.getAgentId(),
                     "定时任务「" + t.getName() + "」开轮时撞上新回合，已顺延 1 分钟");
         } else if (!ScheduledTask.KIND_ONCE.equals(t.getKind())) {
-            schedule(t);
+            // 收尾重排必须用触发事务里刚推进的排期：快照 t 的 nextRunAt 还是已过去的到点
+            // 时间，直接 schedule(t) 算出 delay=0 立即重触发（2026-12-11 日任务每分钟重跑
+            // 的根因）——事务段改重读 fresh 后外层实例不再被更新，这里是唯一漏改的收尾。
+            // 重读最新行顺带吸收并发删除/暂停
+            ScheduledTask cur = tasks.findById(t.getId()).orElse(null);
+            if (cur != null) {
+                schedule(cur);
+            }
         }
     }
 

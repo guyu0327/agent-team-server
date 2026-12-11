@@ -89,15 +89,16 @@ class P5ChangesTest {
 
     private int clamp(int v) throws Exception {
         ContextCompressionService svc = new ContextCompressionService(
-                null, null, null, null, null, null, null, null);
+                null, null, null, null, null, null, null, null, null);
         return (Integer) invoke(svc, "clamp", new Class<?>[]{int.class}, v);
     }
 
     @Test
     void clampSymmetric() throws Exception {
-        assertEquals(20000, clamp(100));
-        assertEquals(20000, clamp(19999));
-        assertEquals(500000, clamp(999999));
-        assertEquals(60000, clamp(60000));
+        // 12-10 预算下限改 50K tokens：低于下限一律钳到下限
+        assertEquals(50000, clamp(100));
+        assertEquals(50000, clamp(19999));
+        assertEquals(999999, clamp(999999));
+        assertEquals(1000000, clamp(1000001));
     }
 }

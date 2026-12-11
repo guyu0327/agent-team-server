@@ -1,5 +1,6 @@
 package com.guyu.agentteam.service.wechat;
 
+import com.guyu.agentteam.service.OutboundProxyService;
 import com.guyu.agentteam.common.Json;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.JsonNode;
@@ -44,6 +45,7 @@ public class WeixinApiClient {
 
     private final HttpClient http = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
+            .proxy(OutboundProxyService.selector())
             .build();
 
     // ---------- 结果结构 ----------

@@ -55,13 +55,16 @@ public class ModelPresetService {
     private final AgentRepository agents;
     private final AgentModelFactory modelFactory;
     private final AppLogService appLogs;
+    private final BuiltinAgentService builtinAgents;
 
     public ModelPresetService(ModelPresetRepository presets, AgentRepository agents,
-                              AgentModelFactory modelFactory, AppLogService appLogs) {
+                              AgentModelFactory modelFactory, AppLogService appLogs,
+                              BuiltinAgentService builtinAgents) {
         this.presets = presets;
         this.agents = agents;
         this.modelFactory = modelFactory;
         this.appLogs = appLogs;
+        this.builtinAgents = builtinAgents;
     }
 
     @Transactional(readOnly = true)
@@ -99,6 +102,8 @@ public class ModelPresetService {
         if (used > 0 || usedAsImage > 0) {
             throw ApiException.badRequest("该预设正被 " + (used + usedAsImage) + " 个智能体使用，无法删除");
         }
+        // 内置智能体（审批官/回复审查器/会话压缩器/群聊编排器）pin 了该模型则顺带清除，角色回落自动选择
+        builtinAgents.clearPresetRefs(id);
         presets.delete(find(id));
     }
 

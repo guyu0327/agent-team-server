@@ -31,11 +31,12 @@ public class AgentService {
     private final ModelPresetRepository presets;
     private final AgentMemoryRepository agentMemories;
     private final ScheduledTaskService scheduledTasks;
+    private final ConversationService conversationService;
 
     public AgentService(AgentRepository agents, ConversationRepository conversations,
                         ConversationMemberRepository members, MessageRepository messages,
                         ModelPresetRepository presets, AgentMemoryRepository agentMemories,
-                        ScheduledTaskService scheduledTasks) {
+                        ScheduledTaskService scheduledTasks, ConversationService conversationService) {
         this.agents = agents;
         this.conversations = conversations;
         this.members = members;
@@ -43,6 +44,7 @@ public class AgentService {
         this.presets = presets;
         this.agentMemories = agentMemories;
         this.scheduledTasks = scheduledTasks;
+        this.conversationService = conversationService;
     }
 
     @Transactional(readOnly = true)
@@ -113,6 +115,11 @@ public class AgentService {
         if (req == null || req.name() == null || req.name().isBlank()) {
             throw ApiException.badRequest("智能体名称不能为空");
         }
+        // 「系统内置」是内置智能体（审批官/回复审查器/会话压缩器/群聊编排器）的固定分组，普通智能体不可占用
+        if (req.groupName() != null
+                && BuiltinAgentCatalog.RESERVED_GROUP_NAMES.contains(req.groupName().trim())) {
+            throw ApiException.badRequest("「" + req.groupName().trim() + "」是系统内置智能体的保留分组名，请换一个分组");
+        }
         if (req.presetId() == null || req.presetId().isBlank()) {
             throw ApiException.badRequest("请选择模型预设");
         }
@@ -145,8 +152,8 @@ public class AgentService {
     }
 
     private void deleteConversation(Conversation conv) {
-        messages.deleteByConversationId(conv.getId());
-        members.deleteByConversationId(conv.getId());
-        conversations.delete(conv);
+        // 走统一删除口径：连带清理文件授权、操作授权并取消名下定时任务（原先只删消息/成员，
+        // 留下孤儿授权行，名下任务要等下次到点 fire 的兜底删除才自愈）
+        conversationService.delete(conv.getId());
     }
 }

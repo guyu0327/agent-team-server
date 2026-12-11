@@ -64,6 +64,7 @@ public class ConversationStreamSupport {
     private final ContextCompressionService compression;
     private final WorkspaceFileTools fileTools;
     private final RoundStatsService roundStats;
+    private final SettingsStore settingsStore;
 
     /** 漏斗里需要落库的运行事件 → 日志类型（op_request 由 OpApprovalService 单独记录，content 类事件不记） */
     private static final Map<String, String> LOGGED_EVENTS = Map.of(
@@ -77,7 +78,7 @@ public class ConversationStreamSupport {
     public ConversationStreamSupport(ConversationRepository conversations, MessageRepository messages,
                                      ModelPresetRepository presets, AppLogService appLogs,
                                      ContextCompressionService compression, WorkspaceFileTools fileTools,
-                                     RoundStatsService roundStats) {
+                                     RoundStatsService roundStats, SettingsStore settingsStore) {
         this.conversations = conversations;
         this.messages = messages;
         this.presets = presets;
@@ -85,6 +86,7 @@ public class ConversationStreamSupport {
         this.compression = compression;
         this.fileTools = fileTools;
         this.roundStats = roundStats;
+        this.settingsStore = settingsStore;
     }
 
     public void send(SseEmitter emitter, String event, Object data) {
@@ -116,7 +118,7 @@ public class ConversationStreamSupport {
         return n;
     }
 
-    /** contextChars 的 token 估算版：系统提示 + 各条消息分别估算后求和（CJK×0.6 + 其他×0.25） */
+    /** contextChars 的 token 估算版：系统提示 + 各条消息分别估算后求和（CJK×0.6 + 其他×0.25），图片按每图常数计入 */
     public static long contextTokens(String sysPrompt, List<Msg> input) {
         long n = estimateTokens(sysPrompt);
         if (input != null) {
@@ -127,10 +129,36 @@ public class ConversationStreamSupport {
                 }
             }
         }
+        return n + imageTokens(input);
+    }
+
+    /**
+     * 单张图片注入的 token 近似值：主流视觉模型 1024 档位每图约 1-1.5k，取中间常数。
+     * provider 实测会把视觉块计入 prompt_tokens，估算不计图片会低估总量，且实测锚点生效后
+     * 分项按估算形状等比折算，会把图片开销摊进系统提示词/工具定义（msgs 段显著偏低、
+     * sys/tools 虚高）。每图成本因模型而异，此常数只求分项形状接近，总量仍以实测锚点为准；
+     * 图片已阅降级为文字注记后下一轮自然回落。回合中途 view_image/截图注入的图不在回合开始
+     * 的估算里（那时还不存在），由实测锚点实时纠正
+     */
+    public static final long IMAGE_ESTIMATE_TOKENS = 1200;
+
+    /** 估算输入消息中的视觉块 token 量（每图 IMAGE_ESTIMATE_TOKENS） */
+    public static long imageTokens(List<Msg> input) {
+        if (input == null) return 0;
+        long n = 0;
+        for (Msg m : input) {
+            List<ContentBlock> blocks = m.getContent();
+            if (blocks == null) continue;
+            for (ContentBlock b : blocks) {
+                if (b instanceof ImageBlock) {
+                    n += IMAGE_ESTIMATE_TOKENS;
+                }
+            }
+        }
         return n;
     }
 
-    /** 注入量的 token 估算拆分：{系统提示词等固定部分, 对话历史}（压缩摘要计入历史侧） */
+    /** 注入量的 token 估算拆分：{系统提示词等固定部分, 对话历史}（压缩摘要与图片视觉块计入历史侧） */
     public long[] tokenParts(String conversationId, String sysPrompt, List<Msg> input) {
         String digestBlock = compression.promptBlock(conversationId);
         long digestTok = estimateTokens(digestBlock);
@@ -144,30 +172,70 @@ public class ConversationStreamSupport {
                 }
             }
         }
+        msgsTok += imageTokens(input);
         return new long[]{sysTok, msgsTok};
     }
 
     /** 回合开始时推送本轮注入上下文的 token 估算量与压缩预算（context_size 事件），前端输入区常驻显示「离压缩还有多远」 */
-    public void sendContextSize(SseEmitter emitter, String conversationId, String sysPrompt, List<Msg> input) {
-        sendContextSize(emitter, conversationId, sysPrompt, input, 0);
+    public void sendContextSize(SseEmitter emitter, Conversation conv, String sysPrompt, List<Msg> input) {
+        long[] toks = tokenParts(conv.getId(), sysPrompt, input);
+        sendContextSize(emitter, conv, toks, 0, null);
+    }
+
+    /** 指定分项估算与实测锚点的指示条推送：回合开始传 anchorOverride=null 读会话持久化锚点，模型调用结束后传本次实测值实时刷新 */
+    public void sendContextSize(SseEmitter emitter, Conversation conv, long[] estParts, long toolDefsTokens, Long anchorOverride) {
+        Long anchor = anchorOverride != null ? anchorOverride : conv.getLastContextTokens();
+        send(emitter, "context_size", contextSizePayload(conv.getId(), estParts[0], toolDefsTokens, estParts[1],
+                anchor, compression.load().budgetChars()));
+    }
+
+    /** 压缩预算（token 口径）读取：SSE payload 与 REST 诊断共用 */
+    public int compressionBudget() {
+        return compression.load().budgetChars();
     }
 
     /**
-     * 上下文注入量推送（面板分项展示用，全 token 估算口径）：sys = 系统提示词等固定注入，
-     * tools = 工具定义 schema，msgs = 对话历史（压缩真正作用的对象）；
-     * chars 字段（历史遗留命名）= 三段之和，budget = 压缩预算。
+     * 上下文指示 payload 统一口径（SSE 事件与 REST /context-size 共用）：
+     * 总量 = max(估算, 实测锚点)。估算（CJK×0.6+其他×0.25）只少不多，实测大时以实测为准——
+     * 实测是 provider 数出的真实注入量（prompt_tokens），系统提示+工具定义+全部历史都在内。
+     * 三段分项 provider 不单给，按估算占比等比缩放对齐总量（msgs 吸收凑整误差，保证求和精确）；
+     * real=true 供前端把「~估算值」切换成精确值展示。
      */
-    public void sendContextSize(SseEmitter emitter, String conversationId, String sysPrompt, List<Msg> input,
-                                long toolDefsTokens) {
-        long[] toks = tokenParts(conversationId, sysPrompt, input);
-        send(emitter, "context_size", Map.of("conversationId", conversationId,
-                "chars", toks[0] + toolDefsTokens + toks[1],
-                "fixed", toks[0],
-                "sys", toks[0],
-                "tools", toolDefsTokens,
-                "msgs", toks[1],
-                "compressible", toks[1],
-                "budget", compression.load().budgetChars()));
+    public static Map<String, Object> contextSizePayload(String conversationId,
+                                                         long estSys, long estTools, long estMsgs,
+                                                         Long anchor, int budget) {
+        long est = estSys + estTools + estMsgs;
+        boolean real = anchor != null && anchor > 0 && anchor > est;
+        long total = real ? anchor : est;
+        double f = est > 0 && total != est ? total / (double) est : 1.0;
+        long sys = Math.round(estSys * f);
+        long tools = Math.round(estTools * f);
+        long msgs = Math.max(0, total - sys - tools);
+        Map<String, Object> out = new java.util.HashMap<>();
+        out.put("conversationId", conversationId);
+        out.put("chars", total);
+        out.put("fixed", sys);
+        out.put("sys", sys);
+        out.put("tools", tools);
+        out.put("msgs", msgs);
+        out.put("compressible", msgs);
+        out.put("budget", budget);
+        out.put("real", real);
+        return out;
+    }
+
+    /**
+     * 记录实测锚点：模型每次调用结束用 provider usage.prompt_tokens（真实完整注入量）覆盖会话最新值。
+     * 同时写回合在用的实体实例与库里最新行——回合收尾的 touchConversation 等整行保存用的是回合
+     * 期间的旧实例，不同步写它的话锚点会在收尾时被冲回 null。
+     */
+    public void recordContextAnchor(Conversation conv, long inputTokens) {
+        if (inputTokens <= 0 || conv == null) return;
+        conv.setLastContextTokens(inputTokens);
+        Conversation c = conversations.findById(conv.getId()).orElse(null);
+        if (c == null) return;
+        c.setLastContextTokens(inputTokens);
+        conversations.save(c);
     }
 
     /**
@@ -260,6 +328,22 @@ public class ConversationStreamSupport {
     /** 各会话进行中的后台压缩（防重复提交；重启即清零，暂缓期同理） */
     private final Set<String> compactingConvIds = ConcurrentHashMap.newKeySet();
 
+    /**
+     * 系统语言回复指令：跟随设置页语言（app.language，默认中文），让模型回复与界面语言一致。
+     * 两态都显式注入（而非仅非中文时注入），混合语言输入下回复语言的确定性更好。
+     */
+    public String languageNote() {
+        String lang;
+        try {
+            lang = settingsStore.read("app.language");
+        } catch (Exception ignored) {
+            lang = null;
+        }
+        return "en".equals(lang)
+                ? "Always respond in English (code, commands, paths and proper nouns excepted)."
+                : "Always respond in Simplified Chinese (code, commands, paths and proper nouns excepted).";
+    }
+
     /** 后台压缩执行器：压缩是一次摘要模型调用，频次低且不许阻塞回合，单线程排队足够 */
     private final ExecutorService compactExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "ctx-compact");
@@ -282,7 +366,13 @@ public class ConversationStreamSupport {
         if (!compactingConvIds.add(conv.getId())) {
             return;
         }
-        send(emitter, "compress_start", Map.of("conversationId", conv.getId()));
+        try {
+            send(emitter, "compress_start", Map.of("conversationId", conv.getId()));
+        } catch (RuntimeException e) {
+            // send 失败（连接断开等）必须释放占位：否则该会话的压缩从此静默失效直至重启
+            compactingConvIds.remove(conv.getId());
+            throw e;
+        }
         compactExecutor.submit(() -> {
             // 预置 false：Error 等未经 catch 的路径直接进 finally 时按失败收尾（发 compress_end 并解锁）
             boolean ok = false;
@@ -1160,6 +1250,27 @@ public class ConversationStreamSupport {
     }
 
     /**
+     * 回合流空闲看门狗：事件间隔超过空闲上限且没有工具在跑即按空闲超时收尾——模型/网关/传输层
+     * 静默挂死不再白等整体上限。工具执行期的合法静默（长命令、ask_user/审批/计划确认的等待——
+     * 它们本身就是未结束的工具调用）由 toolRunning 豁免，工具结束事件到达后重新武装超时窗口。
+     * 必须接在维护 toolRunning 的 doOnNext 下游，保证超时函数读到最新状态。
+     */
+    public static <T> reactor.core.publisher.Flux<T> idleGuard(
+            reactor.core.publisher.Flux<T> source, int idleMinutes,
+            java.util.function.Supplier<Boolean> toolRunning) {
+        java.time.Duration idle = java.time.Duration.ofMinutes(Math.max(1, idleMinutes));
+        return source
+                // 首事件间隔与各事件后的间隔都按空闲上限计时；reactor 没有 Duration+Function 重载，
+                // 统一走 Publisher+Function（Mono.delay 即 Duration 计时）
+                .timeout(reactor.core.publisher.Mono.delay(idle),
+                        ev -> toolRunning.get()
+                                ? reactor.core.publisher.Mono.never()
+                                : reactor.core.publisher.Mono.delay(idle))
+                .onErrorMap(java.util.concurrent.TimeoutException.class,
+                        e -> new RoundIdleTimeoutException("回合空闲超过 " + idleMinutes + " 分钟无活动"));
+    }
+
+    /**
      * thinking_delta 事件载荷（推理模型的思考过程流式增量）：
      * 占位/段落气泡已打开时带 messageId（前端把思考文本渲染进气泡），否则走独立思考条。
      * 思考过程不落库、断线重连不重放，Map.of 不收 null 值故按条件构建。
@@ -1293,6 +1404,27 @@ public class ConversationStreamSupport {
         persist(m);
     }
 
+    /**
+     * 把段间缓冲（思考过程/联网/浏览/工具活动）挂到指定消息上，缓冲全空时不动（幂等）。
+     * finish 总结用：模型可能不流式输出正文、直接 finish 交总结——总结消息不走分段管道，
+     * 缓冲里的思考与工具记录无人承载，残留兜底会为它们补落「仅折叠条」的空气泡；
+     * 在总结消息落库前挂载即可让记录随总结正文同气泡展示，残留兜底自然落空。
+     * 须在 persist 之前调用，避免重复落库。
+     */
+    public void attachSegmentBuffer(Message m, SegState seg) {
+        String thinking = drainThinking(seg.thinking);
+        String web = seg.webLog.drainToJson();
+        String browse = seg.browseLog.drainToJson();
+        String tool = seg.toolLog.drainToJson();
+        if (thinking == null && web == null && browse == null && tool == null) {
+            return;
+        }
+        m.setThinking(thinking);
+        m.setWebActivity(web);
+        m.setBrowseActivity(browse);
+        m.setToolActivity(tool);
+    }
+
     /** 消息分隔符：独立成行的 ---（提示词要求模型用它把长内容拆成多条消息） */
     private static final String SPLIT_MARKER = "---";
 
@@ -1409,11 +1541,13 @@ public class ConversationStreamSupport {
 
     /**
      * 自带展示渠道的工具不走通用上报（避免重复）：web_search/fetch_webpage 有「联网记录」折叠条，
-     * browser_* 有「浏览记录」折叠条；其余工具（文件/图片/技能/任务/记忆等）统一由
-     * TOOL_CALL_START / TOOL_RESULT_END 事件流上报并在气泡下展示。
+     * browser_* 有「浏览记录」折叠条；finish 的总结正文即是展示（气泡正文 + 发回发起会话），
+     * 通用上报纯冗余——且它是协作收尾的强制动作，轮末残留兜底会为它补落「仅工具条」的空气泡。
+     * 其余工具（文件/图片/技能/任务/记忆等）统一由 TOOL_CALL_START / TOOL_RESULT_END 事件流上报并在气泡下展示。
      */
     public static boolean selfReportedTool(String tool) {
-        return tool.startsWith("browser_") || tool.equals("web_search") || tool.equals("fetch_webpage");
+        return tool.startsWith("browser_") || tool.equals("web_search") || tool.equals("fetch_webpage")
+                || tool.equals("finish");
     }
 
     /**
@@ -1454,11 +1588,25 @@ public class ConversationStreamSupport {
     }
 
     /**
+     * ask_user 的问答摘要并入工具入参（resultDigest 键）：end 上报时由 toolTarget 优先取用——
+     * 折叠条目标从「首个问题」升级为完整问答过程（问题 → 用户回答/编排者代答），
+     * 群内不再为每题发系统注记胶囊。摘要由 AskUserService 按会话暂存、处理器读走（poll）传入；
+     * args 缺失时新建承载（入参增量丢失的兜底）。
+     */
+    public static Map<String, Object> mergeAskDigest(String tool, Map<String, Object> args, String digest) {
+        if (!"ask_user".equals(tool) || digest == null || digest.isBlank()) return args;
+        Map<String, Object> merged = args == null ? new java.util.LinkedHashMap<>() : new java.util.LinkedHashMap<>(args);
+        merged.put("resultDigest", digest.strip());
+        return merged;
+    }
+
+    /**
      * 工具箱结果回调：失败结果统一留痕。
      * 不存在的工具（模型幻觉工具名）在框架 Toolkit 层就被拒掉，不经过任何工具包装器，
      * 此前这类失败运行日志完全没记录、活动记录也只有 ok:false 看不到原因；
      * 这里把错误文本按 callId 暂存供活动记录透出，并对不存在的工具写一条 error 运行日志
      * （真实工具的异常已由文件路由代理等各处自行记录，不重复记）。
+     * 注意：回调只在工具主动向 ToolEmitter 发 chunk 时触发，普通 @Tool 方法的返回值不走这里。
      */
     public void wireToolErrorLog(Toolkit toolkit, java.util.Map<String, String> errorTexts,
                                  String conversationId, Agent agent) {
@@ -1559,7 +1707,79 @@ public class ConversationStreamSupport {
                 item.put("target", target.get("target"));
                 if (target.get("openPath") != null) item.put("openPath", target.get("openPath"));
             }
+            String diff = diffOf(tool, conversationId, input);
+            if (diff != null) {
+                item.put("diff", diff);
+            }
+            // 运行命令卡片：完整命令 + 原始输出 + 退出码（裁掉框架追加的退出码标记行，避免与退出码字段重复）。
+            // 输出取自工具侧会话级暂存（普通 @Tool 返回值不经过结果回调，见 wireToolErrorLog 注释）
+            if ("execute".equals(tool)) {
+                String command = input == null ? null : textArg(input, "command");
+                if (command != null && !command.isBlank()) {
+                    item.put("command", ToolResultText.truncate(command, SHELL_OUTPUT_MAX));
+                }
+                String shellOutput = fileTools.takeShellOutput(conversationId);
+                if (shellOutput != null && !shellOutput.isBlank()) {
+                    String display = shellOutput;
+                    // 框架输出格式（Windows 实测）：开头是「Exit code: N\n\n」头标记，
+                    // 非 0 退出码时结尾还会再追一个同款标记——两头都裁掉，避免与退出码徽标重复
+                    if (display.startsWith("Exit code: ")) {
+                        int nl = display.indexOf('\n');
+                        display = nl >= 0 ? display.substring(nl + 1) : "";
+                    }
+                    java.util.regex.Matcher tail =
+                            java.util.regex.Pattern.compile("Exit code: \\d+\\s*$").matcher(display);
+                    if (tail.find()) {
+                        display = display.substring(0, tail.start());
+                    }
+                    display = display.strip();
+                    if (!display.isEmpty()) {
+                        item.put("output", ToolResultText.truncate(display, SHELL_OUTPUT_MAX));
+                    }
+                    Integer code = ToolResultText.exitCodeOf(shellOutput);
+                    if (code != null) {
+                        item.put("exitCode", code);
+                    }
+                }
+            }
             log.add(item);
+        }
+    }
+
+    /** execute 输出在活动卡片上的截断上限：够看清执行过程，又不至于把单条消息撑爆 */
+    private static final int SHELL_OUTPUT_MAX = 2000;
+
+    /**
+     * write_file/edit_file 的对比文本（折叠条 diff 卡片）：edit 用入参 old/new 即可；
+     * write 取写入前快照 vs 新内容（快照取后即删，无快照=新建文件，diff 即全文新增）。
+     * 其余工具与异常一律返回 null，不影响活动条目本身。
+     */
+    private String diffOf(String tool, String conversationId, Map<String, Object> input) {
+        if (input == null || input.isEmpty()) {
+            return null;
+        }
+        try {
+            return switch (tool) {
+                case "write_file" -> {
+                    String path = textArg(input, "path");
+                    String content = firstNonBlank(textArg(input, "content"),
+                            firstNonBlank(textArg(input, "text"), textArg(input, "new_content")));
+                    yield path == null || content == null
+                            ? null
+                            : com.guyu.agentteam.service.tool.ToolDiff.build(
+                                    fileTools.takePreWrite(conversationId, path), content);
+                }
+                case "edit_file" -> {
+                    String old = textArg(input, "old_string");
+                    String neu = textArg(input, "new_string");
+                    yield old == null || neu == null
+                            ? null
+                            : com.guyu.agentteam.service.tool.ToolDiff.build(old, neu);
+                }
+                default -> null;
+            };
+        } catch (Exception e) {
+            return null;
         }
     }
 
@@ -1580,7 +1800,7 @@ public class ConversationStreamSupport {
                 openPath = pathArg(input, "path", "dir", "directory");
                 if (openPath == null) target = textArg(input, "pattern");
             }
-            case "execute" -> target = textArg(input, "command");
+            case "execute" -> target = firstNonBlank(textArg(input, "description"), textArg(input, "command"));
             case "generate_image" -> target = textArg(input, "prompt");
             case "schedule_task" -> target = textArg(input, "name");
             case "update_scheduled_task", "cancel_scheduled_task" ->
@@ -1597,7 +1817,7 @@ public class ConversationStreamSupport {
             case "add_member" -> target = textArg(input, "member");
             case "recordToMemory" -> target = firstNonBlank(listFirst(input.get("content")), textArg(input, "thinking"));
             case "retrieveFromMemory" -> target = listFirst(input.get("keywords"));
-            case "ask_user" -> target = listFirst(input.get("questions"));
+            case "ask_user" -> target = firstNonBlank(textArg(input, "resultDigest"), listFirst(input.get("questions")));
             default -> {
                 // 未列举的工具（MCP 服务器工具等）：通用回退取 path/url/command 等常见键，
                 // 再不行取第一个字符串值——折叠条至少能显示「它在对什么操作」
@@ -1625,7 +1845,9 @@ public class ConversationStreamSupport {
             return r;
         }
         if (target == null || target.isBlank()) return null;
-        if (target.length() > 120) target = target.substring(0, 120) + "…";
+        // ask_user 携带问答摘要（resultDigest）：放宽到 600 字容纳整轮问答；其余工具目标摘要维持 120
+        int cap = "ask_user".equals(tool) ? 600 : 120;
+        if (target.length() > cap) target = target.substring(0, cap) + "…";
         Map<String, Object> r = new java.util.LinkedHashMap<>();
         r.put("target", target);
         return r;

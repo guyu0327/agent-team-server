@@ -136,8 +136,7 @@ public class BrowserTools {
         }
 
         private static String ellipsis(String s, int max) {
-            if (s == null) return "";
-            return s.length() > max ? s.substring(0, max) + "…" : s;
+            return ToolResultText.ellipsis(s, max);
         }
 
         @Tool(name = "browser_open", description = "Open a web page in a real browser and return its title "

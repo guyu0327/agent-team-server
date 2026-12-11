@@ -16,7 +16,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
+import java.net.Inet6Address;
+import java.net.InetAddress;
 import java.net.URI;
+import java.net.UnknownHostException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -102,6 +105,9 @@ public class BrowserService {
         this.settings = settings;
         this.fileTools = fileTools;
         sweeper.scheduleAtFixedRate(this::sweepIdle, 60, 60, TimeUnit.SECONDS);
+        // 过程截图滚动清理：browser/computer 目录是操作过程产物，启动 90 秒后与每小时一次，
+        // 清掉超过保留期（7 天）的文件——无人清理会随使用持续缓涨
+        sweeper.scheduleWithFixedDelay(this::cleanShotArtifacts, 90, 3600, TimeUnit.SECONDS);
     }
 
     // ---------- 对 BrowserTools 暴露的操作 ----------
@@ -126,23 +132,53 @@ public class BrowserService {
         if (host.isEmpty()) {
             throw new IllegalArgumentException("URL 缺少主机名：" + t);
         }
-        if (host.startsWith("[")) {
-            // IPv6 字面量：拦回环与链路本地
-            String v6 = host.substring(1, host.length() - 1).toLowerCase();
-            if (v6.startsWith("::1") || v6.startsWith("fe80:") || v6.startsWith("fc") || v6.startsWith("fd")) {
+        // 统一按解析后的地址归一判内网：拦住字面正则挡不住的写法——短格式（127.1）、
+        // 十进制整数 IP（2130706433）、十六进制段（0x7f.1）、IPv4-mapped IPv6（[::ffff:127.0.0.1]）。
+        // IP 字面量由 JDK 本地解析（不发 DNS）；域名做一次 DNS，解析到内网同样拦
+        //（DNS rebinding 是解析级校验挡不住的连接级攻击，属已知残留）
+        String bare = host.startsWith("[") ? host.substring(1, host.length() - 1) : host;
+        if (bare.equals("localhost") || bare.endsWith(".localhost")) {
+            throw new IllegalArgumentException("不允许访问本机地址：" + t);
+        }
+        try {
+            InetAddress addr = InetAddress.getByName(bare);
+            if (isPrivateAddress(addr)) {
                 throw new IllegalArgumentException("不允许访问本机/内网地址：" + t);
             }
-        } else {
-            if (host.equals("localhost") || host.endsWith(".localhost") || host.equals("0.0.0.0")) {
-                throw new IllegalArgumentException("不允许访问本机地址：" + t);
-            }
-            if (host.matches("127\\.\\d+\\.\\d+\\.\\d+") || host.matches("10\\.\\d+\\.\\d+\\.\\d+")
-                    || host.matches("192\\.168\\.\\d+\\.\\d+") || host.matches("169\\.254\\.\\d+\\.\\d+")
-                    || host.matches("172\\.(1[6-9]|2\\d|3[01])\\.\\d+\\.\\d+")) {
-                throw new IllegalArgumentException("不允许访问内网地址：" + t);
-            }
+        } catch (UnknownHostException ignored) {
+            // 主机名解析不出（含离线环境）：放行，交由后续连接自然报错
         }
         return uri.toString();
+    }
+
+    /** 回环/私网/链路本地/unique local/组播等内网段判定（0.0.0.0 由 isAnyLocalAddress 覆盖） */
+    private static boolean isPrivateAddress(InetAddress a) {
+        if (a.isLoopbackAddress() || a.isLinkLocalAddress() || a.isSiteLocalAddress()
+                || a.isAnyLocalAddress() || a.isMulticastAddress()) {
+            return true;
+        }
+        if (a instanceof Inet6Address) {
+            byte[] b = a.getAddress();
+            if ((b[0] & 0xfe) == 0xfc) {
+                return true; // fc00::/7 unique local（含日常使用的 fd00::/8）
+            }
+            // IPv4-mapped（::ffff:0:0/96）与 IPv4-compatible（高 96 位全 0）：末 4 字节按 IPv4 复判
+            boolean v4Inside = true;
+            for (int i = 0; i < 10; i++) {
+                if (b[i] != 0) {
+                    v4Inside = false;
+                    break;
+                }
+            }
+            if (v4Inside && (b[10] == 0 && b[11] == 0 || b[10] == (byte) 0xff && b[11] == (byte) 0xff)) {
+                try {
+                    return isPrivateAddress(InetAddress.getByAddress(new byte[]{b[12], b[13], b[14], b[15]}));
+                } catch (UnknownHostException ignored) {
+                    // 4 字节构造不会抛，防御性兜底
+                }
+            }
+        }
+        return false;
     }
 
     public PageInfo navigate(String conversationId, String url) {
@@ -514,6 +550,8 @@ public class BrowserService {
     public void closeSession(String conversationId) {
         submit(() -> {
             Session s = sessions.remove(conversationId);
+            // 会话快照缓存随会话一并移除：只增不减会随会话数缓慢累积
+            lastCurrentSnapshots.remove(conversationId);
             if (s != null) {
                 saveState(s);
                 s.context.close();
@@ -633,6 +671,7 @@ public class BrowserService {
             }
             if (fallback == null) {
                 sessions.remove(conversationId);
+                lastCurrentSnapshots.remove(conversationId);
                 try {
                     saveState(stale);
                 } catch (Exception ignored) {
@@ -723,6 +762,7 @@ public class BrowserService {
         }
         BrowserType chromium = playwright.chromium();
         List<String> tried = new ArrayList<>();
+        // 浏览器自动化跟随系统代理（Chromium 原生行为），不出站代理不设独立开关
         for (String channel : List.of("msedge", "chrome")) {
             try {
                 browser = chromium.launch(new BrowserType.LaunchOptions()
@@ -747,6 +787,7 @@ public class BrowserService {
     private void closeBrowserLocked() {
         for (String id : List.copyOf(sessions.keySet())) {
             Session s = sessions.remove(id);
+            lastCurrentSnapshots.remove(id);
             if (s != null) {
                 try {
                     saveState(s);
@@ -789,6 +830,7 @@ public class BrowserService {
         for (String id : idle) {
             ops.submit(() -> {
                 Session s = sessions.remove(id);
+                lastCurrentSnapshots.remove(id);
                 if (s != null) {
                     saveState(s);
                     try {
@@ -798,6 +840,40 @@ public class BrowserService {
                     }
                 }
             });
+        }
+    }
+
+    /** 过程截图滚动清理：browser/computer 目录保留最近 7 天，超龄文件删除（工作区根下的所有会话目录） */
+    private void cleanShotArtifacts() {
+        try {
+            Path base = Paths.get(fileTools.primaryRoot());
+            long cutoff = System.currentTimeMillis() - 7L * 24 * 3600_000L;
+            try (java.util.stream.Stream<Path> walk = Files.walk(base, 4)) {
+                walk.filter(p -> Files.isDirectory(p))
+                        .filter(p -> {
+                            String n = p.getFileName().toString();
+                            return "browser".equals(n) || "computer".equals(n);
+                        })
+                        .forEach(this::purgeOldShots);
+            }
+        } catch (Exception e) {
+            log.warn("过程截图清理失败：{}", e.toString());
+        }
+    }
+
+    private void purgeOldShots(Path dir) {
+        try (java.util.stream.Stream<Path> list = Files.list(dir)) {
+            for (Path p : list.toList()) {
+                try {
+                    if (Files.getLastModifiedTime(p).toMillis() < System.currentTimeMillis() - 7L * 24 * 3600_000L) {
+                        Files.deleteIfExists(p);
+                    }
+                } catch (Exception ignored) {
+                    // 单个文件被占用删不掉：留给下轮
+                }
+            }
+        } catch (Exception ignored) {
+            // 目录读不了：跳过
         }
     }
 

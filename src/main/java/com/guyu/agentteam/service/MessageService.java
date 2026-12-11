@@ -79,10 +79,15 @@ public class MessageService {
             String label = ConversationFileGrant.TYPE_IMAGE.equals(grants.get(0).getType()) ? "[图片] " : "[文件] ";
             preview = label + grants.get(0).getName() + (grants.size() > 1 ? " 等 " + grants.size() + " 项" : "");
         }
-        conv.setLastMessage(preview);
-        conv.setLastMessageAt(now);
-        conv.setUpdatedAt(now);
-        conversations.save(conv);
+        // 后台任务唤醒通知不写会话列表预览（senderId=bgtask）：消息流里它按系统分隔条隐藏，
+        // 列表却显示多行附注全文，与「结束通知不在消息流展示」口径冲突；也不顶列表排序——
+        // 智能体随后的汇报会以自己的文本刷新预览与时间戳
+        if (!"bgtask".equals(m.getSenderId())) {
+            conv.setLastMessage(preview);
+            conv.setLastMessageAt(now);
+            conv.setUpdatedAt(now);
+            conversations.save(conv);
+        }
         return m;
     }
 

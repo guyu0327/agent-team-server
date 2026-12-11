@@ -80,12 +80,6 @@ public class ComputerTools {
     private record RefFrame(boolean zoom, int w, int h, int ox, int oy) {
     }
 
-    /** 最近一次回传图的参照系 */
-    private volatile RefFrame ref;
-
-    /** 最近一次全屏截图的原始分辨率版本（zoom 裁剪与点击核对图的数据源） */
-    private volatile BufferedImage lastOriginal;
-
     public ComputerTools(WorkspaceFileTools fileTools) {
         this.fileTools = fileTools;
     }
@@ -117,6 +111,17 @@ public class ComputerTools {
 
         private final Supplier<String> conversationId;
         private final OpRequestSink sink;
+
+        /**
+         * 模型坐标参照系与原始全屏图：随会话实例隔离——多会话（或群聊编排者+被委派成员）并发
+         * 使用键鼠时互不串位，避免按对方参照系换算出错误的真实点击；物理操作仍经外层单例锁串行。
+         * zoom=false：全屏降采样图，尺寸 {w,h}，点击坐标乘 屏幕尺寸/图尺寸 换算；
+         * zoom=true：局部放大图（原始分辨率 1:1），左上角对应屏幕 (ox,oy)，点击坐标加偏移即屏幕坐标。
+         */
+        private volatile RefFrame ref;
+
+        /** 最近一次全屏截图的原始分辨率版本（zoom 裁剪与点击核对图的数据源） */
+        private volatile BufferedImage lastOriginal;
 
         ComputerTool(Supplier<String> conversationId, OpRequestSink sink) {
             this.conversationId = conversationId;
@@ -212,19 +217,22 @@ public class ComputerTools {
                         description = "true for double-click; omit for single click")
                 Boolean doubleClick) {
             boolean dbl = Boolean.TRUE.equals(doubleClick);
+            // 参照系缺失说明本轮还没截过图：坐标会按裸屏幕坐标执行，与审批卡「坐标基于最近一次
+            // 回传图像估算」的承诺矛盾——拒绝并引导先截图，而不是把幻觉坐标原样落到真实屏幕
+            RefFrame f = ref;
+            if (f == null) {
+                return ToolResultBlock.error("还没有可依据的截图：请先调用 computer_screenshot，"
+                        + "再按回传图上的像素坐标给出 x、y（不接受裸屏幕坐标）。");
+            }
             String desc = (dbl ? "双击" : "单击") + "图像坐标 (" + x + ", " + y + ")";
             if (!sink.request(OperationGrant.OP_COMPUTER, desc,
                     "即将移动并点击鼠标，期间请勿操作键鼠；坐标基于最近一次回传图像估算。", null)) {
                 return ToolResultBlock.error(DENIED);
             }
             java.awt.Dimension screen = java.awt.Toolkit.getDefaultToolkit().getScreenSize();
-            RefFrame f = ref;
             int cx;
             int cy;
-            if (f == null) {
-                cx = x;
-                cy = y;
-            } else if (f.zoom()) {
+            if (f.zoom()) {
                 cx = f.ox() + x;
                 cy = f.oy() + y;
             } else {
@@ -265,6 +273,28 @@ public class ComputerTools {
             } catch (Exception e) {
                 return ToolResultBlock.error(desc + "失败：" + msg(e));
             }
+        }
+
+        /** 全屏截图：原始分辨率版缓存进 lastOriginal（zoom/核对图数据源），回传降采样图并把参照系切回全屏图 */
+        private Shot shotPng() throws Exception {
+            synchronized (ComputerTools.this) {
+                BufferedImage original = freshOriginal();
+                BufferedImage thumb = downscale(original);
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                ImageIO.write(thumb, "png", bos);
+                return new Shot(bos.toByteArray(), thumb.getWidth(), thumb.getHeight());
+            }
+        }
+
+        /** 重截全屏原始图并更新本实例的 lastOriginal 与全屏参照系（须在 synchronize 内调用）；返回原始版供裁剪 */
+        private BufferedImage freshOriginal() throws Exception {
+            Robot r = robot();
+            java.awt.Dimension screen = java.awt.Toolkit.getDefaultToolkit().getScreenSize();
+            BufferedImage original = r.createScreenCapture(new Rectangle(screen));
+            lastOriginal = original;
+            BufferedImage thumb = downscale(original);
+            ref = new RefFrame(false, thumb.getWidth(), thumb.getHeight(), 0, 0);
+            return original;
         }
 
         @Tool(name = "computer_key", description = "Press a key or key combination on the physical keyboard, "
@@ -470,28 +500,6 @@ public class ComputerTools {
 
     /** 一次截图：PNG 字节 + 实际回传分辨率（降采样后） */
     private record Shot(byte[] png, int width, int height) {
-    }
-
-    /** 全屏截图：原始分辨率版缓存进 lastOriginal（zoom/核对图数据源），回传降采样图并把参照系切回全屏图 */
-    private Shot shotPng() throws Exception {
-        synchronized (this) {
-            BufferedImage original = freshOriginal();
-            BufferedImage thumb = downscale(original);
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            ImageIO.write(thumb, "png", bos);
-            return new Shot(bos.toByteArray(), thumb.getWidth(), thumb.getHeight());
-        }
-    }
-
-    /** 重截全屏原始图并更新 lastOriginal 与全屏参照系（须在 synchronize 内调用）；返回原始版供裁剪 */
-    private BufferedImage freshOriginal() throws Exception {
-        Robot r = robot();
-        java.awt.Dimension screen = java.awt.Toolkit.getDefaultToolkit().getScreenSize();
-        BufferedImage original = r.createScreenCapture(new Rectangle(screen));
-        lastOriginal = original;
-        BufferedImage thumb = downscale(original);
-        ref = new RefFrame(false, thumb.getWidth(), thumb.getHeight(), 0, 0);
-        return original;
     }
 
     /** 以 (cx, cy) 为中心从原始截图裁边长 side 的局部（自动收敛到屏内），供点击核对图 */

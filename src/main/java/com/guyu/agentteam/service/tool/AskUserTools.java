@@ -10,7 +10,6 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -34,12 +33,13 @@ public class AskUserTools {
     }
 
     /**
-     * 注册 ask_user 工具。proxy 非空时先经编排者代答（被委派成员链路，proxyName 为编排者名）；
-     * note 非空时把「成员提问 → 代答/转问用户」的过程写进协作群留痕（系统注记）。
+     * 注册 ask_user 工具。proxy 非空时先经编排者代答（被委派成员链路，proxyName 为编排者名）。
+     * 问答过程不再发系统注记：结果文本（「问题→回答」全文）经 Toolkit 结果回调按 callId 暂存，
+     * 随活动记录并入折叠条目标（ConversationStreamSupport.mergeAskDigest）。
      */
     public void register(Toolkit toolkit, SseEmitter emitter, Agent agent, Supplier<String> conversationId,
-                         Function<String, String> proxy, Supplier<String> proxyName, Consumer<String> note) {
-        toolkit.registerTool(new Instance(askUsers, emitter, agent, conversationId, proxy, proxyName, note));
+                         Function<String, String> proxy, Supplier<String> proxyName) {
+        toolkit.registerTool(new Instance(askUsers, emitter, agent, conversationId, proxy, proxyName));
     }
 
     private static class Instance {
@@ -50,20 +50,17 @@ public class AskUserTools {
         private final Supplier<String> conversationId;
         /** 非空=成员链路：question → 编排者代答文本；null 表示编排者也判断不了，升级问用户 */
         private final Function<String, String> proxy;
-        /** 成员链路的编排者名（结果文案与留痕里区分答案来源） */
+        /** 成员链路的编排者名（结果文案里区分答案来源） */
         private final Supplier<String> proxyName;
-        /** 非空=成员链路留痕：把提问与答案来源写进协作群 */
-        private final Consumer<String> note;
 
         Instance(AskUserService askUsers, SseEmitter emitter, Agent agent, Supplier<String> conversationId,
-                 Function<String, String> proxy, Supplier<String> proxyName, Consumer<String> note) {
+                 Function<String, String> proxy, Supplier<String> proxyName) {
             this.askUsers = askUsers;
             this.emitter = emitter;
             this.agent = agent;
             this.conversationId = conversationId;
             this.proxy = proxy;
             this.proxyName = proxyName;
-            this.note = note;
         }
 
         @Tool(name = "ask_user", description = "Ask the user to make decisions when requirements are ambiguous "
@@ -102,7 +99,8 @@ public class AskUserTools {
                 String raw = i < options.size() && options.get(i) != null ? options.get(i) : "";
                 parsed.add(parseOptions(raw));
             }
-            List<AskUserService.AskOutcome> outcomes = askUsers.ask(emitter, agent, conversationId.get(), qs, parsed);
+            List<AskUserService.AskOutcome> outcomes =
+                    askUsers.ask(emitter, agent, conversationId.get(), qs, parsed, proxy, proxyName);
             StringBuilder sb = new StringBuilder();
             for (int i = 0; i < qs.size(); i++) {
                 String q = qs.get(i);
@@ -115,14 +113,14 @@ public class AskUserTools {
                 } else {
                     source = o.answer() + "。请按你的最佳判断继续，并在回复中说明你的假设。";
                 }
+                // 问题与答案分行、不同问题间空一行：模型易读，折叠条多行渲染同样受益
                 if (sb.length() > 0) {
-                    sb.append("\n");
+                    sb.append("\n\n");
                 }
-                sb.append("问题").append(i + 1).append("「").append(q).append("」→ ").append(source);
-                if (note != null) {
-                    note.accept("成员「" + agent.getName() + "」提问：" + q + "\n→ " + source);
-                }
+                sb.append("问题").append(i + 1).append("「").append(q).append("」\n→ ").append(source);
             }
+            // 问答全文按会话暂存：事件处理器在结果上报时取走并入折叠条目标（普通 String 工具不走 chunk 回调）
+            askUsers.putDigest(conversationId.get(), sb.toString());
             return sb.toString();
         }
 

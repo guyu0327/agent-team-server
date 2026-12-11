@@ -63,13 +63,15 @@ public class ConversationController {
     private final ConversationStreamSupport streamSupport;
     private final com.guyu.agentteam.service.RoundStatsService roundStatsService;
     private final com.guyu.agentteam.service.PlanConfirmService planConfirm;
+    private final com.guyu.agentteam.service.ConversationTitleService titleService;
 
     public ConversationController(ConversationService conversationService, MessageService messageService,
                                   ChatStreamService chatStreamService, OrchestrationService orchestrationService,
                                   FileGrantService fileGrantService, OpApprovalService opApproval,
                                   AskUserService askUsers, ConversationStreamSupport streamSupport,
                                   com.guyu.agentteam.service.RoundStatsService roundStatsService,
-                                  com.guyu.agentteam.service.PlanConfirmService planConfirm) {
+                                  com.guyu.agentteam.service.PlanConfirmService planConfirm,
+                                  com.guyu.agentteam.service.ConversationTitleService titleService) {
         this.conversationService = conversationService;
         this.messageService = messageService;
         this.chatStreamService = chatStreamService;
@@ -80,6 +82,7 @@ public class ConversationController {
         this.streamSupport = streamSupport;
         this.roundStatsService = roundStatsService;
         this.planConfirm = planConfirm;
+        this.titleService = titleService;
     }
 
     /** 会话的回合统计（历史详情按 lastMessageId 挂到对应轮次末尾显示） */
@@ -142,6 +145,16 @@ public class ConversationController {
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void rename(@PathVariable String id, @RequestBody NameRequest req) {
         conversationService.rename(id, req.name());
+    }
+
+    /** 手动重新生成 AI 标题（历史会话详情页）：同步概括对话主题，返回新名称 */
+    @PostMapping("/{id}/title")
+    public Map<String, Object> regenerateTitle(@PathVariable String id) {
+        String name = titleService.regenerate(id);
+        if (name == null) {
+            throw ApiException.badRequest("无法生成标题：会话消息不足或没有可用模型");
+        }
+        return Map.of("name", name);
     }
 
     @PutMapping("/{id}/pin")
@@ -211,6 +224,10 @@ public class ConversationController {
     @DeleteMapping("/{id}/messages")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void reset(@PathVariable String id) {
+        // 与 archive/resetGroup 同款先停回合：进行中的回复/后台压缩收尾时用旧实例全行 save，
+        // 会把刚清掉的摘要/水位线/实测锚点原样写回（清空不彻底修复被架空，旧摘要重新拼进 system prompt）
+        orchestrationService.stop(id);
+        chatStreamService.stop(id);
         conversationService.reset(id);
     }
 

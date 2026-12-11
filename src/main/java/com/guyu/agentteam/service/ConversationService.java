@@ -51,12 +51,16 @@ public class ConversationService {
     private final ConversationFileGrantRepository fileGrants;
     private final OperationGrantRepository operationGrants;
     private final ScheduledTaskService scheduledTasks;
+    private final BuiltinAgentService builtinAgents;
+    private final ConversationTitleService titleService;
+    private final BackgroundTaskManager bgTasks;
 
     public ConversationService(ConversationRepository conversations, ConversationMemberRepository members,
                                MessageRepository messages, AgentRepository agents,
                                ConversationFileGrantRepository fileGrants,
                                OperationGrantRepository operationGrants,
-                               ScheduledTaskService scheduledTasks) {
+                               ScheduledTaskService scheduledTasks, BuiltinAgentService builtinAgents,
+                               ConversationTitleService titleService, BackgroundTaskManager bgTasks) {
         this.conversations = conversations;
         this.members = members;
         this.messages = messages;
@@ -64,6 +68,9 @@ public class ConversationService {
         this.fileGrants = fileGrants;
         this.operationGrants = operationGrants;
         this.scheduledTasks = scheduledTasks;
+        this.builtinAgents = builtinAgents;
+        this.titleService = titleService;
+        this.bgTasks = bgTasks;
     }
 
     /** 分叉名称的基名：剥掉尾部旧「（分叉…）」后缀；整名就是旧后缀的（早期空名分叉）视为无基名 */
@@ -239,6 +246,8 @@ public class ConversationService {
     public void rename(String id, String name) {
         Conversation c = getEntity(id);
         c.setName(name == null ? "" : name.trim());
+        // 用户定名：之后的 AI 自动命名不再覆盖（V35 title_custom）
+        c.setTitleCustom(true);
         c.setUpdatedAt(System.currentTimeMillis());
         conversations.save(c);
     }
@@ -325,20 +334,33 @@ public class ConversationService {
         c.setForkedFrom(src.getId());
         c.setForkLabel(childLabel);
         // 截止点：指定消息必须属于源会话
-        Long upto = null;
+        String cutId = null;
         if (uptoMessageId != null && !uptoMessageId.isBlank()) {
             Message cut = messages.findById(uptoMessageId)
                     .filter(m -> m.getConversationId().equals(id))
                     .orElseThrow(() -> ApiException.badRequest("分叉点消息不存在"));
-            upto = cut.getCreatedAt();
+            cutId = cut.getId();
         }
         List<Message> source = messages.findByConversationIdOrderByCreatedAtAsc(id);
+        // 按下标定位截止消息：同毫秒落库的消息（saveMessage 均取 currentTimeMillis）按时间戳
+        // 比较会越过分叉点被一并复制进分叉
+        int cutIndex = Integer.MAX_VALUE;
+        if (cutId != null) {
+            cutIndex = -1;
+            for (int i = 0; i < source.size(); i++) {
+                if (cutId.equals(source.get(i).getId())) {
+                    cutIndex = i;
+                    break;
+                }
+            }
+            if (cutIndex < 0) {
+                throw ApiException.badRequest("分叉点消息不存在");
+            }
+        }
         List<Message> copies = new ArrayList<>();
         Map<String, String> copiedIds = new HashMap<>();
-        for (Message m : source) {
-            if (upto != null && (m.getCreatedAt() == null || m.getCreatedAt() > upto)) {
-                break;
-            }
+        for (int i = 0; i <= Math.min(cutIndex, source.size() - 1); i++) {
+            Message m = source.get(i);
             Message copy = new Message();
             copy.setId(Ids.next());
             copiedIds.put(m.getId(), copy.getId());
@@ -437,6 +459,8 @@ public class ConversationService {
 
     @Transactional
     public void delete(String id) {
+        // 会话没了后台任务不挂着：先停运行中任务再删（既定取舍，历史输出文件随删除清理留待后续）
+        bgTasks.stopByConversation(id);
         deleteAll(getEntity(id));
     }
 
@@ -447,6 +471,7 @@ public class ConversationService {
         if (c.getArchivedAt() != null) {
             return;
         }
+        bgTasks.stopByConversation(id);
         scheduledTasks.cancelAllForConversation(id);
         if (!messages.existsByConversationId(id)) {
             deleteAll(c);
@@ -497,11 +522,14 @@ public class ConversationService {
         c.setLastReadAt(now);
         c.setUpdatedAt(now);
         conversations.save(c);
+        // 归档后后台概括主题生成 AI 标题（单聊历史页不再只显示智能体名）；条件不符时内部静默跳过
+        titleService.scheduleTitle(c.getId());
     }
 
     @Transactional
     public void reset(String id) {
         Conversation c = getEntity(id);
+        bgTasks.stopByConversation(id);
         messages.deleteByConversationId(id);
         fileGrants.deleteByConversationId(id);
         operationGrants.deleteByConversationId(id);
@@ -510,6 +538,12 @@ public class ConversationService {
         c.setLastMessageAt(null);
         c.setLastReadAt(now);
         c.setUpdatedAt(now);
+        // 消息已清空，旧实测锚点失效：不清会顶着压缩前的大数值，指示条永远回不到低位
+        c.setLastContextTokens(null);
+        // 旧摘要与水位线一并失效：摘要描述的是已删除的历史，不清会永久拼进 system prompt
+        // （下轮压缩还会按「已有摘要」把旧摘要滚入新摘要，永久固化），清空会话应从零开始
+        c.setContextDigest(null);
+        c.setDigestWatermark(null);
         conversations.save(c);
     }
 
@@ -600,6 +634,8 @@ public class ConversationService {
         c.setName(name);
         c.setChatMode("passive");
         c.setPinned(false);
+        // 智能审批默认值跟随工具审批器卡片上的全局开关（只影响新会话；已有会话各自保留）
+        c.setReviewEnabled(builtinAgents.isDefaultReviewEnabled());
         c.setLastMessage("");
         c.setCreatedAt(now);
         c.setUpdatedAt(now);
@@ -625,6 +661,7 @@ public class ConversationService {
 
     private void deleteAll(Conversation c) {
         scheduledTasks.cancelAllForConversation(c.getId());
+        bgTasks.purgeByConversation(c.getId());
         messages.deleteByConversationId(c.getId());
         members.deleteByConversationId(c.getId());
         fileGrants.deleteByConversationId(c.getId());

@@ -22,6 +22,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * 提问工具（ask_user）的问答链路：智能体遇到高代价歧义时向前端发提问卡片并阻塞等用户作答，
@@ -45,6 +47,24 @@ public class AskUserService {
     private final AppLogService appLogs;
 
     private final Map<String, PendingAsk> pending = new ConcurrentHashMap<>();
+
+    /** 最近一次 ask_user 的问答摘要（conversationId → 「问题→回答」全文）：随工具结果进成员上下文，
+     *  并由事件处理器在 TOOL_RESULT_END 时取走并入折叠条目标（普通 String 工具不走 chunk 回调，只能按会话暂存） */
+    private final Map<String, String> lastDigests = new ConcurrentHashMap<>();
+
+    /** 记录本会话最近一次 ask_user 的问答摘要（工具方法返回前调用，恰在结果事件之前可见） */
+    public void putDigest(String conversationId, String digest) {
+        if (conversationId != null && digest != null && !digest.isBlank()) {
+            lastDigests.put(conversationId, digest.strip());
+        }
+    }
+
+    /** 取走本会话最近的问答摘要（读后即清；无则 null——非 ask_user 调用不产生） */
+    public String pollDigest(String conversationId) {
+        if (conversationId == null) return null;
+        String v = lastDigests.remove(conversationId);
+        return v == null || v.isBlank() ? null : v;
+    }
 
     private static final class PendingAsk {
         final CompletableFuture<String> future = new CompletableFuture<>();
@@ -81,13 +101,25 @@ public class AskUserService {
     /**
      * 逐个弹出问题并阻塞等待答案。一次调用带多个问题时逐个发卡（同一时刻消息流里只有一张 active 卡），
      * 前一个被回答（或超时）后才发下一个。
+     * proxy 非空（被委派成员链路）时每题先经编排者轻量代答：答上来直接作为工具结果继续（记运行日志留痕，
+     * 与「向用户提问」同类型），未能代答（escalate/调用失败，失败已由 proxyAnswer 记日志）才落 askOne 弹用户卡。
      */
     public List<AskOutcome> ask(SseEmitter emitter, Agent agent, String conversationId,
-                                List<String> questions, List<List<String>> optionsList) {
+                                List<String> questions, List<List<String>> optionsList,
+                                Function<String, String> proxy, Supplier<String> proxyName) {
         List<AskOutcome> outcomes = new ArrayList<>();
         for (int i = 0; i < questions.size(); i++) {
-            outcomes.add(askOne(emitter, agent, conversationId, questions.get(i),
-                    i < optionsList.size() ? optionsList.get(i) : List.of()));
+            String question = questions.get(i);
+            List<String> options = i < optionsList.size() ? optionsList.get(i) : List.of();
+            String proxied = proxy == null ? null : proxy.apply(question);
+            if (proxied != null && !proxied.isBlank()) {
+                appLogs.record(AppLog.TYPE_ASK_USER, conversationId, agent.getId(),
+                        "「" + agent.getName() + "」提问「" + question + "」，编排者「"
+                                + (proxyName == null ? "编排者" : proxyName.get()) + "」代答：" + ellipsis(proxied, 200));
+                outcomes.add(AskOutcome.ofProxy(proxied));
+                continue;
+            }
+            outcomes.add(askOne(emitter, agent, conversationId, question, options));
         }
         return outcomes;
     }
@@ -148,14 +180,19 @@ public class AskUserService {
 
     /**
      * 编排者代答：成员执行中的疑问先由编排者以独立轻量调用判断（不进任何对话上下文）。
-     * 返回 null 表示编排者也判断不了（escalate）或调用失败/超时——调用方升级弹用户卡片。
+     * 返回 null 表示编排者未能代答——escalate（须用户本人决定）、无有效输出或调用失败/超时，
+     * 无论哪种结果都在此处记运行日志留痕（成功代答由 ask() 层记录），用户可回查编排者每次是否尽责；
+     * 调用方升级弹用户卡片。
      */
     public String proxyAnswer(Agent orchestrator, ModelPreset preset, String conversationId,
-                              String taskContext, String question) {
+                              String taskContext, String question, Agent member) {
+        String prefix = (member == null ? "" : "成员「" + member.getName() + "」提问「" + question + "」，")
+                + "编排者「" + orchestrator.getName() + "」";
         String ask = "【任务背景】\n" + ellipsis(taskContext, 4000)
                 + "\n\n【成员的问题】\n" + ellipsis(question, 1000)
-                + "\n\n请基于任务背景直接回答成员的问题（answer 字段，要明确、可执行）；"
-                + "若你判断这个问题必须由用户本人决定（需求方向、个人偏好、预算等），answer 留空并在 escalate 填 true。";
+                + "\n\n请基于任务背景直接回答成员的问题（answer 字段一两句话、明确可执行即可，不要展开完整方案或规格）；"
+                + "若你判断这个问题必须由用户本人决定（需求方向、个人偏好、预算等），answer 留空并在 escalate 填 true——"
+                + "凡是结论指向「须由用户决定」的都直接升级，不要代写替代方案或默认规格。";
         try (ReActAgent judge = ReActAgent.builder()
                 .name("orchestrator-proxy")
                 .sysPrompt("你是团队编排者。你委派的成员在执行任务中遇到疑问来问你，请站在整体任务与用户需求的角度"
@@ -165,13 +202,25 @@ public class AskUserService {
             Msg decision = judge.call(List.of(new UserMessage(List.of(TextBlock.builder().text(ask).build()))),
                     ProxyAnswer.class).block(PROXY_TIMEOUT);
             ProxyAnswer a = decision == null ? null : decision.getStructuredData(ProxyAnswer.class);
-            if (a == null || a.isEscalate() || Str.isBlank(a.getAnswer())) {
+            if (a == null) {
+                appLogs.record(AppLog.TYPE_ASK_USER, conversationId, orchestrator.getId(),
+                        prefix + "无有效输出，未代答，转问用户");
+                return null;
+            }
+            if (a.isEscalate()) {
+                appLogs.record(AppLog.TYPE_ASK_USER, conversationId, orchestrator.getId(),
+                        prefix + "判断须由用户本人决定，未代答，升级转问用户");
+                return null;
+            }
+            if (Str.isBlank(a.getAnswer())) {
+                appLogs.record(AppLog.TYPE_ASK_USER, conversationId, orchestrator.getId(),
+                        prefix + "未能给出有效代答，转问用户");
                 return null;
             }
             return a.getAnswer().trim();
         } catch (Exception e) {
             appLogs.record(AppLog.TYPE_ASK_USER, conversationId, orchestrator.getId(),
-                    "编排者「" + orchestrator.getName() + "」代答失败（"
+                    prefix + "代答失败（"
                             + ellipsis(e.getMessage() == null ? e.toString() : e.getMessage(), 200) + "），转问用户");
             return null;
         }

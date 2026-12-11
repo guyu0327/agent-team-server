@@ -1,5 +1,6 @@
 package com.guyu.agentteam.service.qq;
 
+import com.guyu.agentteam.service.OutboundProxyService;
 import com.guyu.agentteam.common.ApiException;
 import com.guyu.agentteam.common.Json;
 import org.springframework.stereotype.Component;
@@ -50,6 +51,7 @@ public class QqQrService {
 
     private final HttpClient http = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
+            .proxy(OutboundProxyService.selector())
             .build();
     private final SecureRandom random = new SecureRandom();
     private final ConcurrentHashMap<String, Session> sessions = new ConcurrentHashMap<>();

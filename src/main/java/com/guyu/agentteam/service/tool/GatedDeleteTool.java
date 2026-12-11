@@ -38,8 +38,10 @@ public class GatedDeleteTool {
     }
 
     @Tool(name = "delete_file", description = "Permanently delete one file or an EMPTY directory inside the "
-            + "sandbox. Irreversible; user must approve via card. Non-empty directories: delete files one "
-            + "by one. Use it to clean up intermediate artifacts you created.")
+            + "sandbox. Irreversible; user must approve via card. Non-empty directories: do NOT delete their "
+            + "contents one by one — each delete needs its own approval card and spams the user; tell the "
+            + "user to clean such a directory up in File Management instead. Use it to remove intermediate "
+            + "artifacts you created.")
     public String deleteFile(
             @ToolParam(name = "path", required = true,
                     description = "Path of the file or empty directory to delete, relative to the workspace "
@@ -99,7 +101,7 @@ public class GatedDeleteTool {
             return "已永久删除" + (dir ? "空目录" : "文件") + "：" + n;
         } catch (DirectoryNotEmptyException e) {
             return ToolResultText.fail("目录非空，无法直接删除：" + t,
-                    "本工具仅删文件与空目录；请先逐个删除其中的文件，或请用户在「文件管理」里清理");
+                    "本工具仅删文件与空目录；非空目录的整棵清理请在「文件管理」里进行（逐个删文件会连发审批卡，不建议）");
         } catch (Exception e) {
             String msg = e.getMessage() == null || e.getMessage().isBlank() ? e.getClass().getSimpleName() : e.getMessage();
             try {
