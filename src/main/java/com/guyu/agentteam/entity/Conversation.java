@@ -60,4 +60,14 @@ public class Conversation {
     /** 上下文指示实测锚点：会话最近一次模型调用的真实注入 token 数（provider usage.prompt_tokens）。
      * 非空时指示条与压缩触发线取 max(估算, 实测)——provider 数出来的不会少算；压缩成功后清空重测 */
     private Long lastContextTokens;
+    /** 会话级模型切换（单聊）：用户在消息页点选的预设内模型 ID；NULL/空白或已不在预设列表时按预设默认模型处理。
+     * 只作用于本会话主智能体的回复模型，不随智能体带走；回复进行中不可切换（回合末整行保存会回写回合初快照） */
+    private String modelName;
+    /** 会话级推理强度（单聊）：消息页切换弹窗点选的档位（low/medium/high）；NULL/空白按预设档位处理，
+     * 后端按协议换算思考参数。作用域与 modelName 相同：仅本会话主回复模型，回复进行中不可切换 */
+    private String reasoningEffort;
+    /** 会话工作区（群聊）：该群聊专属的工作区目录绝对路径；NULL/空白按全局主工作区处理。
+     * 文件工具相对路径基准与沙箱首根随之切换（全局主工作区与白名单仍可按绝对路径访问）；
+     * 目录由用户在界面显式选择、应用代为创建，切换时未手动改名的群自动跟随目录名 */
+    private String workspace;
 }

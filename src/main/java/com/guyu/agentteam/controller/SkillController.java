@@ -1,5 +1,6 @@
 package com.guyu.agentteam.controller;
 
+import com.guyu.agentteam.dto.ProjectSkillGroupDto;
 import com.guyu.agentteam.dto.SkillDetailDto;
 import com.guyu.agentteam.dto.SkillSummaryDto;
 import com.guyu.agentteam.dto.SkillUpsertRequest;
@@ -32,6 +33,12 @@ public class SkillController {
         return skills.list();
     }
 
+    /** 项目技能分组：每个绑定会话工作区的目录一组（工作区 → 群名），技能项带工作区编码 ID */
+    @GetMapping("/projects")
+    public List<ProjectSkillGroupDto> projects() {
+        return skills.listProjects();
+    }
+
     @GetMapping("/{skillId}")
     public SkillDetailDto get(@PathVariable String skillId) {
         return skills.get(skillId);
@@ -48,14 +55,25 @@ public class SkillController {
         return skills.update(skillId, req);
     }
 
-    /** 使用范围：设为/取消全局（所有智能体可用） */
+    /** 使用范围：用户级技能设为/取消全局；工作区技能转译为「启用状态」+「可用成员」白名单 */
     @PutMapping("/{skillId}/scope")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void setScope(@PathVariable String skillId, @RequestBody ScopeRequest req) {
-        skills.setGlobal(skillId, req != null && req.global());
+        skills.setScope(skillId, req != null && req.global(), req == null ? null : req.agents());
     }
 
-    public record ScopeRequest(boolean global) {
+    /** 工作区技能 scope 请求体：agents 为成员白名单（null/空 = 全体成员可用） */
+    public record ScopeRequest(boolean global, List<String> agents) {
+    }
+
+    /** 从全局技能库把选中技能复制进指定项目工作区（项目技能分组的安装入口），返回已装技能目录名 */
+    @PostMapping("/workspace-install")
+    public List<String> installToWorkspace(@RequestBody WorkspaceInstallRequest req) {
+        return skills.installFromLibrary(req == null ? null : req.workspace(),
+                req == null ? null : req.skillIds());
+    }
+
+    public record WorkspaceInstallRequest(String workspace, List<String> skillIds) {
     }
 
     @DeleteMapping("/{skillId}")

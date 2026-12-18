@@ -26,4 +26,7 @@ public interface ConversationRepository extends JpaRepository<Conversation, Stri
 
     /** 早期分叉无层级标号：启动补齐用 */
     List<Conversation> findByForkedFromIsNotNullAndForkLabelIsNullOrderByCreatedAtAsc();
+
+    /** 绑定了会话工作区的群聊：项目技能分组（工作区 → 群名）与项目级指令/技能展示用 */
+    List<Conversation> findByWorkspaceIsNotNull();
 }

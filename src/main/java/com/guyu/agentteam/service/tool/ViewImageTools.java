@@ -97,7 +97,7 @@ public class ViewImageTools {
             } catch (Exception e) {
                 return null;
             }
-            Path abs = (p.isAbsolute() ? p : Paths.get(fileTools.primaryRoot()).resolve(p)).normalize();
+            Path abs = (p.isAbsolute() ? p : Paths.get(fileTools.primaryRootFor(conversationId.get())).resolve(p)).normalize();
             for (Path root : fileTools.allowedRootsFor(conversationId.get())) {
                 if (abs.startsWith(root)) {
                     return abs;

@@ -11,7 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class ChatStreamServiceMentionsTest {
 
     private boolean mentions(String content, String name) throws Exception {
-        ChatStreamService svc = new ChatStreamService(null, null, null, null, null, null,
+        ChatStreamService svc = new ChatStreamService(null, null, null, null, null, null, null,
                 null, null, null, null, null, null, null, null, null, null, null, null, null,
                 null, null, null, null, null, null, null, null);
         Method m = ChatStreamService.class.getDeclaredMethod("mentions", String.class, String.class);

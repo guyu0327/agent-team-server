@@ -92,7 +92,7 @@ public class ConversationTitleService {
                 generate(conversationId, false);
             } catch (Exception e) {
                 // 后台任务兜底：任何异常不影响归档流程，只留痕
-                log.warn("会话 {} 自动命名异常：{}", conversationId, e.toString());
+                log.warn("会话 {} 自动命名异常：{}", conversationId, e.toString(), e);
             }
         });
     }
@@ -117,6 +117,9 @@ public class ConversationTitleService {
             }
             if (Boolean.TRUE.equals(c.getTitleCustom())) {
                 return null; // 用户已定名，不覆盖
+            }
+            if (c.getWorkspace() != null && !c.getWorkspace().isBlank()) {
+                return null; // 会话工作区已把群名绑定到目录名（工作区即项目身份），自动命名让位
             }
         }
         if (!ConversationService.CATEGORY_CHAT.equals(c.getCategory())) {
@@ -213,7 +216,7 @@ public class ConversationTitleService {
         try (ReActAgent namer = ReActAgent.builder()
                 .name("conversation-namer")
                 .sysPrompt(BuiltinAgentCatalog.CONVERSATION_NAMER_PROMPT)
-                .model(modelFactory.create(source, preset))
+                .model(modelFactory.createUtilityModel(source, preset))
                 .modelExecutionConfig(ConversationStreamSupport.modelCallExecutionConfig())
                 .build()) {
             io.agentscope.core.message.Msg out = namer

@@ -1,5 +1,6 @@
 package com.guyu.agentteam.service;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.guyu.agentteam.common.ApiException;
 import com.guyu.agentteam.common.Json;
 import com.guyu.agentteam.dto.ContextCompressionDto;
@@ -16,6 +17,7 @@ import com.guyu.agentteam.repository.ConversationRepository;
 import com.guyu.agentteam.repository.MessageRepository;
 import com.guyu.agentteam.repository.ModelPresetRepository;
 import com.guyu.agentteam.service.orchestration.AgentModelFactory;
+import com.guyu.agentteam.service.orchestration.ModelCatalog;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.UserMessage;
@@ -38,6 +40,9 @@ import java.util.stream.Collectors;
  * 一起用会话模型压缩成新摘要（digest，拼进 system prompt），水位线随之推进；
  * 压缩同步显性（compress_start/end 事件，前端气泡下方显示「正在压缩」），
  * 失败降级为纯截断（historyMsgs 按预算从最新往回取）并进入暂缓期，恢复后自动重试。
+ * 预算常驻生效规则：min(用户设置预算, 会话当前模型的官方上下文窗口)——用户设 200K、
+ * 模型 1M 时按 200K 触发；模型只有 128K 时按 128K 触发（90% 触发线不变）；
+ * 未收录目录回落用户设置预算。
  */
 @Service
 public class ContextCompressionService {
@@ -93,6 +98,11 @@ public class ContextCompressionService {
         this.builtinAgents = builtinAgents;
     }
 
+    /**
+     * 压缩预算设置：budgetChars 为 token 口径（历史字段名，已随 token 口径切换迁移）。
+     * ignoreUnknown 兼容历史 JSON 里的已删除字段（followModel 开关等），解析不炸、字段自然弃用。
+     */
+    @JsonIgnoreProperties(ignoreUnknown = true)
     public record Settings(boolean enabled, int budgetChars) {
     }
 
@@ -134,6 +144,40 @@ public class ContextCompressionService {
         return Math.max(BUDGET_MIN, Math.min(v, BUDGET_MAX));
     }
 
+    /**
+     * 会话生效预算（token）：min(用户设置预算, 会话当前模型的官方上下文窗口)——用户设 200K、
+     * 模型 1M 时按 200K 走；模型窗口更小（如 128K）时按窗口走，触发线 90% 不变，
+     * 小窗口模型因此自动提前压缩防溢出；模型未收录目录、预设缺失回落用户设置预算。
+     * 指示条 payload、压缩触发判定、保留段切分共用同一值（口径永不打架）。
+     * 会话当前模型的解析与出线同源（AgentModelFactory.build）：会话级点选须仍在回复方预设模型列表内，
+     * 否则回落预设默认模型。
+     */
+    public long effectiveBudgetTokens(Conversation conv, Agent modelOwner) {
+        Settings s = load();
+        Long ctx = contextWindowOf(conv, modelOwner);
+        if (ctx == null || ctx <= 0 || ctx >= s.budgetChars()) {
+            return s.budgetChars();
+        }
+        return ctx;
+    }
+
+    /** 会话当前模型的官方上下文窗口（token），模型未收录目录、预设缺失或回复方为空返回 null */
+    private Long contextWindowOf(Conversation conv, Agent modelOwner) {
+        if (modelOwner == null) {
+            return null;
+        }
+        Optional<ModelPreset> preset = presetOf(modelOwner);
+        if (preset.isEmpty()) {
+            return null;
+        }
+        String picked = conv.getModelName() == null ? "" : conv.getModelName().trim();
+        String modelName = picked.isEmpty() || !preset.get().modelList().contains(picked)
+                ? preset.get().resolveDefaultModel()
+                : picked;
+        ModelCatalog.Entry c = ModelCatalog.lookup(modelName);
+        return c == null ? null : c.context();
+    }
+
     /** 会话的滚动摘要文本（systemPrompt 拼接用），无摘要返回 null */
     public String digestOf(String conversationId) {
         return conversations.findById(conversationId)
@@ -153,7 +197,8 @@ public class ContextCompressionService {
     }
 
     /**
-     * 是否需要压缩：已启用且不在失败暂缓期、模型预设可用，且总注入量达到预算的 90%。
+     * 是否需要压缩：已启用且不在失败暂缓期、模型预设可用，且总注入量达到预算的 90%
+     * （预算为会话生效值：用户设置与模型窗口取小，见 effectiveBudgetTokens）。
      * totalTokens 是「系统提示词 + 拼装输入」的 token 估算量（与指示条同一口径——估算对象须是
      * 含署名、QQ 发送者前缀、【系统行动记录】、附件完整注记等拼装文本的 unscoped 输入，
      * raw 正文粗估会少算这些，出现指示条 90% 了后端还没到线的错位），且须有可滚入摘要的旧消息
@@ -171,12 +216,12 @@ public class ContextCompressionService {
         if (presetOf(modelOwner).isEmpty()) {
             return false;
         }
-        Settings s = load();
-        if (totalTokens < (long) (s.budgetChars() * COMPACT_TRIGGER_RATIO)) {
+        long budget = effectiveBudgetTokens(conv, modelOwner);
+        if (totalTokens < (long) (budget * COMPACT_TRIGGER_RATIO)) {
             return false;
         }
         List<Message> effective = afterWatermark(textMessages(conv.getId()), conv.getDigestWatermark());
-        return suffixStartOf(effective, s.budgetChars()) > 0;
+        return suffixStartOf(effective, (int) budget) > 0;
     }
 
     /**
@@ -189,9 +234,9 @@ public class ContextCompressionService {
         if (!needsCompact(conv, modelOwner, totalTokens)) {
             return false;
         }
-        Settings s = load();
+        int budget = (int) effectiveBudgetTokens(conv, modelOwner);
         List<Message> effective = afterWatermark(textMessages(conv.getId()), conv.getDigestWatermark());
-        int suffixStart = suffixStartOf(effective, s.budgetChars());
+        int suffixStart = suffixStartOf(effective, budget);
         List<Message> overflow = new ArrayList<>(effective.subList(0, suffixStart));
         String digest = summarize(conv, modelOwner, presetOf(modelOwner).get(), overflow);
         if (digest == null) {
@@ -312,7 +357,7 @@ public class ContextCompressionService {
         try (ReActAgent summarizer = ReActAgent.builder()
                 .name("context-summarizer")
                 .sysPrompt(BuiltinAgentCatalog.CONTEXT_COMPACTOR_PROMPT)
-                .model(modelFactory.create(summarySource, summaryUse))
+                .model(modelFactory.createUtilityModel(summarySource, summaryUse))
                 .modelExecutionConfig(ConversationStreamSupport.modelCallExecutionConfig())
                 .build()) {
             // 纯文本调用，不走结构化输出：部分服务商/推理模型对「工具式结构化返回」支持不稳，

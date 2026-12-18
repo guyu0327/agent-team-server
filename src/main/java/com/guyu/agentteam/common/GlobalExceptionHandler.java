@@ -56,7 +56,7 @@ public class GlobalExceptionHandler {
      */
     @ExceptionHandler(AsyncRequestNotUsableException.class)
     public void sseDisconnected(AsyncRequestNotUsableException e) {
-        log.info("SSE 客户端已断开，停止推送：{}", e.getMessage());
+        log.info("SSE 客户端已断开，停止推送：{}", e.getMessage(), e);
     }
 
     @ExceptionHandler(Exception.class)

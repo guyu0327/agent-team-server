@@ -42,7 +42,7 @@ class ChatStreamServiceHostTest {
     }
 
     private List<Agent> responders(Conversation conv, String content) throws Exception {
-        ChatStreamService svc = new ChatStreamService(members, agents, null, null, null, null,
+        ChatStreamService svc = new ChatStreamService(members, agents, null, null, null, null, null,
                 null, null, null, null, null, null, null, null, null, null, null, null, null,
                 null, null, null, null, null, null, null, null);
         Method m = ChatStreamService.class.getDeclaredMethod("responders",
@@ -106,7 +106,7 @@ class ChatStreamServiceHostTest {
 
     @Test
     void isFreeDiscussionNeedsGroupAndFreeMode() throws Exception {
-        ChatStreamService svc = new ChatStreamService(members, agents, null, null, null, null,
+        ChatStreamService svc = new ChatStreamService(members, agents, null, null, null, null, null,
                 null, null, null, null, null, null, null, null, null, null, null, null, null,
                 null, null, null, null, null, null, null, null);
         Method m = ChatStreamService.class.getDeclaredMethod("isFreeDiscussion", Conversation.class);

@@ -43,10 +43,10 @@ public class BackgroundTaskManager {
 
     /** 单任务输出采集中断线：超过即停采标记截断（防止刷屏命令把磁盘写爆），进程照跑 */
     private static final long CAPTURE_CAP = 64L * 1024 * 1024;
-    /** 完成后日志压缩线与保留量：超 4MB 重写为「头 64KB + 标注 + 尾 3MB」 */
-    private static final long COMPACT_OVER = 4L * 1024 * 1024;
-    private static final long KEEP_HEAD = 64 * 1024;
-    private static final long KEEP_TAIL = 3L * 1024 * 1024;
+    /** 完成后日志压缩线与保留量：超 64MB 重写为「头 1MB + 标注 + 尾 16MB」（中段丢弃量在标注里如实写明） */
+    private static final long COMPACT_OVER = 64L * 1024 * 1024;
+    private static final long KEEP_HEAD = 1024 * 1024;
+    private static final long KEEP_TAIL = 16L * 1024 * 1024;
     /** 唤醒消息里带的输出尾部与并入附注的总上限 */
     private static final int WAKE_TAIL_CHARS = 800;
     private static final int MERGE_NOTE_MAX = 8000;

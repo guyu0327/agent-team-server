@@ -325,7 +325,8 @@ public class BrowserService {
                     if (attempt == 1) {
                         page.waitForTimeout(400);
                     } else {
-                        throw new IllegalStateException("获取局部结构失败：" + brief(e));
+                        log.warn("获取局部结构失败（重试后仍失败，完整异常见堆栈）", e);
+                        throw new IllegalStateException("获取局部结构失败：" + brief(e), e);
                     }
                 }
             }
@@ -500,7 +501,7 @@ public class BrowserService {
                 Files.write(target, png);
                 file = target.toAbsolutePath().toString().replace('\\', '/');
             } catch (Exception e) {
-                log.warn("浏览截图落盘失败：{}", e.toString());
+                log.warn("浏览截图落盘失败：{}", e.toString(), e);
             }
             return new Shot(file, png);
         });
@@ -580,7 +581,7 @@ public class BrowserService {
             Files.createDirectories(stateFile().getParent());
             s.context.storageState(new BrowserContext.StorageStateOptions().setPath(stateFile()));
         } catch (Exception e) {
-            log.warn("浏览器登录态保存失败：{}", e.toString());
+            log.warn("浏览器登录态保存失败：{}", e.toString(), e);
         }
     }
 
@@ -590,7 +591,7 @@ public class BrowserService {
             try {
                 Files.deleteIfExists(stateFile());
             } catch (Exception e) {
-                log.warn("清除浏览器登录态失败：{}", e.toString());
+                log.warn("清除浏览器登录态失败：{}", e.toString(), e);
             }
         });
     }
@@ -706,7 +707,7 @@ public class BrowserService {
                     opts.setStorageStatePath(state);
                     log.info("已恢复浏览器登录态：{}", state);
                 } catch (Exception e) {
-                    log.warn("浏览器登录态加载失败（按全新身份继续）：{}", e.toString());
+                    log.warn("浏览器登录态加载失败（按全新身份继续）：{}", e.toString(), e);
                 }
             }
         }
@@ -744,7 +745,7 @@ public class BrowserService {
                     playwright = Playwright.create();
                 } catch (RuntimeException e) {
                     last = e;
-                    log.warn("Playwright 驱动初始化失败（第 {}/{} 次）：{}", attempt, CREATE_ATTEMPTS, e.toString());
+                    log.warn("Playwright 驱动初始化失败（第 {}/{} 次）：{}", attempt, CREATE_ATTEMPTS, e.toString(), e);
                     if (attempt < CREATE_ATTEMPTS) {
                         try {
                             Thread.sleep(1000L * attempt);
@@ -857,7 +858,7 @@ public class BrowserService {
                         .forEach(this::purgeOldShots);
             }
         } catch (Exception e) {
-            log.warn("过程截图清理失败：{}", e.toString());
+            log.warn("过程截图清理失败：{}", e.toString(), e);
         }
     }
 
@@ -997,7 +998,7 @@ public class BrowserService {
                 if (attempt == 1) {
                     page.waitForTimeout(600);
                 } else {
-                    log.info("页面快照重试后仍失败（动作已执行，导航竞态或特殊页面）：{}", e.toString());
+                    log.info("页面快照重试后仍失败（动作已执行，导航竞态或特殊页面）：{}", e.toString(), e);
                     return SNAPSHOT_UNAVAILABLE;
                 }
             }
@@ -1026,7 +1027,7 @@ public class BrowserService {
                     + " + (alt ? '：' + alt.slice(0, 30) : ''));"
                     + " } return n; }");
         } catch (Exception e) {
-            log.debug("内容图标记失败（不影响快照）：{}", e.toString());
+            log.debug("内容图标记失败（不影响快照）：{}", e.toString(), e);
         }
     }
 
@@ -1046,6 +1047,7 @@ public class BrowserService {
         return "浏览器启动失败：" + e.getMessage();
     }
 
+    /** 面向模型/用户的短因（仅用于异常 message）；完整异常必须在抛出前或同处用日志记全（带 e 堆栈），日志侧禁止再走 brief */
     private static String brief(Throwable t) {
         String m = t.getMessage();
         return m == null ? t.getClass().getSimpleName() : (m.length() > 120 ? m.substring(0, 120) + "…" : m);

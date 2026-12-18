@@ -13,6 +13,7 @@ import java.util.function.Supplier;
  * 阻塞等待用户决定——批准则委托框架执行（传 null RuntimeContext：LocalFilesystemWithShell
  * 构造时已固定 shellCwd 且未设 NamespaceFactory，执行路径不会解引用该参数），拒绝/超时返回引导文本。
  * 非 0 退出码：模型侧附自纠建议，运行日志叠加全量输出（报错分层）。
+ * delegate 由会话 ID 现取：shellCwd 固定在构造里，会话工作区随编排目标切换，必须按当前会话解析。
  */
 public class GatedShellTool {
 
@@ -24,16 +25,18 @@ public class GatedShellTool {
     /** 暂存给活动卡片的单次输出上限（保头截尾，尾部退出码标记补回） */
     private static final int STASH_MAX = 64 * 1024;
 
-    private final ShellExecuteTool delegate;
+    /** 按会话 ID 现取执行器：shellCwd 固定在 LocalFilesystemWithShell 构造里，会话工作区动态切换靠现建覆盖 */
+    private final java.util.function.Function<String, ShellExecuteTool> delegateFor;
     private final Supplier<String> conversationId;
     private final OpRequestSink sink;
     private final AppLogService appLog;
     /** execute 原始输出的会话级暂存入口（text=null 清除）：活动卡片在 end 上报时取走展示 */
     private final java.util.function.BiConsumer<String, String> outputStash;
 
-    public GatedShellTool(ShellExecuteTool delegate, Supplier<String> conversationId, OpRequestSink sink,
+    public GatedShellTool(java.util.function.Function<String, ShellExecuteTool> delegateFor,
+                          Supplier<String> conversationId, OpRequestSink sink,
                           AppLogService appLog, java.util.function.BiConsumer<String, String> outputStash) {
-        this.delegate = delegate;
+        this.delegateFor = delegateFor;
         this.conversationId = conversationId;
         this.sink = sink;
         this.appLog = appLog;
@@ -68,7 +71,7 @@ public class GatedShellTool {
         } catch (Exception ignored) {
             // 暂存失败不影响执行
         }
-        String output = delegate.execute(null, command, workingDirectory, seconds);
+        String output = delegateFor.apply(cid).execute(null, command, workingDirectory, seconds);
         try {
             // 暂存上限 64KB：保头截尾（卡片看的是输出开头），退出码标记在尾部须补回，解析与展示都靠它
             String toStash = output;

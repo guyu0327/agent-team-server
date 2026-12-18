@@ -11,6 +11,7 @@ import com.guyu.agentteam.dto.HostRequest;
 import com.guyu.agentteam.dto.OpGrantDto;
 import com.guyu.agentteam.dto.GroupChatRequest;
 import com.guyu.agentteam.dto.MessageDto;
+import com.guyu.agentteam.dto.ModelRequest;
 import com.guyu.agentteam.dto.PlanAnswerRequest;
 import com.guyu.agentteam.dto.PlanConfirmRequest;
 import com.guyu.agentteam.dto.MessagePageDto;
@@ -20,6 +21,7 @@ import com.guyu.agentteam.dto.PinRequest;
 import com.guyu.agentteam.dto.ReviewEnabledRequest;
 import com.guyu.agentteam.dto.SendRequest;
 import com.guyu.agentteam.dto.OpGrantRequest;
+import com.guyu.agentteam.dto.WorkspaceRequest;
 import com.guyu.agentteam.dto.SingleChatRequest;
 import com.guyu.agentteam.entity.Conversation;
 import com.guyu.agentteam.entity.ConversationFileGrant;
@@ -147,6 +149,12 @@ public class ConversationController {
         conversationService.rename(id, req.name());
     }
 
+    /** 群聊工作区：设置/更换/清除（workspace 为空即清除）；未手动改名的群自动跟随目录名 */
+    @PutMapping("/{id}/workspace")
+    public ConversationDto setWorkspace(@PathVariable String id, @RequestBody WorkspaceRequest req) {
+        return conversationService.setWorkspace(id, req.workspace());
+    }
+
     /** 手动重新生成 AI 标题（历史会话详情页）：同步概括对话主题，返回新名称 */
     @PostMapping("/{id}/title")
     public Map<String, Object> regenerateTitle(@PathVariable String id) {
@@ -177,9 +185,22 @@ public class ConversationController {
         conversationService.setHost(id, req.agentId());
     }
 
+    /** 会话级模型/推理强度切换（单聊）：两字段语义见 ModelRequest——空串清除、null 保持不变 */
+    @PutMapping("/{id}/model")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void setModel(@PathVariable String id, @RequestBody ModelRequest req) {
+        conversationService.setModel(id, req.modelName(), req.reasoningEffort());
+    }
+
     @PostMapping("/{id}/read")
     public ConversationDto markRead(@PathVariable String id) {
         return conversationService.markRead(id);
+    }
+
+    /** 标记未读（消息列表右键）：lastReadAt 回拨到最后一条非用户消息之前，派生未读数 ≥1 */
+    @PostMapping("/{id}/unread")
+    public ConversationDto markUnread(@PathVariable String id) {
+        return conversationService.markUnread(id);
     }
 
     @PostMapping("/{id}/members")

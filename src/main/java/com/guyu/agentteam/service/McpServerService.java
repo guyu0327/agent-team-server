@@ -270,7 +270,7 @@ public class McpServerService {
                     ? "连接超时（" + CONNECT_TIMEOUT.getSeconds() + " 秒无响应），请检查命令或地址是否正确"
                     : e.getClass().getSimpleName() + ": " + trim(msg, 300);
             errors.put(s.getId(), text);
-            log.warn("MCP 服务器「{}」连接失败：{}", s.getName(), e.toString());
+            log.warn("MCP 服务器「{}」连接失败：{}", s.getName(), e.toString(), e);
         }
     }
 

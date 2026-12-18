@@ -60,10 +60,16 @@ public class AgentController {
         return agentService.update(id, req);
     }
 
+    /** 删除智能体；解散名单随响应返回，前端 toast 提示哪些群因成员不足被一并解散 */
     @DeleteMapping("/{id}")
-    @ResponseStatus(HttpStatus.NO_CONTENT)
-    public void delete(@PathVariable String id) {
-        agentService.delete(id);
+    public java.util.Map<String, Object> delete(@PathVariable String id) {
+        return java.util.Map.of("dissolved", agentService.delete(id));
+    }
+
+    /** 删除前影响面查询：单聊/群聊数量 + 将随删除解散的群聊名单，前端据此在确认框提示删除后果 */
+    @GetMapping("/{id}/usage")
+    public java.util.Map<String, Object> usage(@PathVariable String id) {
+        return agentService.usage(id);
     }
 
     /** 智能体的长期记忆（由智能体在对话中自行记录），最新在前 */

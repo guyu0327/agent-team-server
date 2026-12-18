@@ -25,7 +25,7 @@ public class DashscopeImageAdapter extends AbstractImageAdapter {
                 .put("size", size.replace('x', '*'))
                 .put("prompt_extend", false);
         ObjectNode body = MAPPER.createObjectNode()
-                .put("model", preset.getName());
+                .put("model", preset.resolveDefaultModel());
         body.set("input", input);
         body.set("parameters", parameters);
 

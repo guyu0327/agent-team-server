@@ -79,7 +79,7 @@ public class AppLogService {
             try {
                 tx.executeWithoutResult(status -> logs.saveAll(rest));
             } catch (Exception e) {
-                log.warn("退出时尾部日志落库失败（丢弃 {} 条）: {}", rest.size(), e.getMessage());
+                log.warn("退出时尾部日志落库失败（丢弃 {} 条）: {}", rest.size(), e.getMessage(), e);
             }
         }
     }
@@ -136,7 +136,7 @@ public class AppLogService {
         try {
             tx.executeWithoutResult(status -> logs.saveAll(batch));
         } catch (Exception e) {
-            log.warn("日志落库失败（丢弃 {} 条）: {}", batch.size(), e.getMessage());
+            log.warn("日志落库失败（丢弃 {} 条）: {}", batch.size(), e.getMessage(), e);
         }
         cleanupIfNeeded();
     }
@@ -153,7 +153,7 @@ public class AppLogService {
                 log.info("已清理 {} 条过期运行日志", removed);
             }
         } catch (Exception e) {
-            log.warn("过期日志清理失败: {}", e.getMessage());
+            log.warn("过期日志清理失败: {}", e.getMessage(), e);
         }
     }
 

@@ -42,6 +42,9 @@ public interface MessageRepository extends JpaRepository<Message, String> {
     /** 任务线程预览重指用：最新一条带任务归属的消息（无主消息对任务页不可见，预览不指向它们） */
     Optional<Message> findTopByConversationIdAndTaskIdIsNotNullOrderByCreatedAtDescIdDesc(String conversationId);
 
+    /** 标记未读用：最新一条非用户消息（AI/外部通道），lastReadAt 回拨到它之前即派生未读数 ≥1 */
+    Optional<Message> findTopByConversationIdAndSenderTypeNotOrderByCreatedAtDescIdDesc(String conversationId, String senderType);
+
     boolean existsByConversationId(String conversationId);
 
     void deleteByConversationId(String conversationId);

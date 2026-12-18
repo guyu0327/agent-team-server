@@ -132,9 +132,8 @@ public class SmartReviewService {
                 default -> null;
             };
         } catch (Exception e) {
-            String msg = e.getMessage() == null ? e.toString() : e.getMessage();
             appLogs.record(AppLog.TYPE_SMART_REVIEW, conversationId, requester.getId(),
-                    "工具审批器裁决失败（" + ellipsis(msg, 200) + "），按原审批流程处理");
+                    "工具审批器裁决失败（" + ConversationStreamSupport.errorDetail(e) + "），按原审批流程处理");
             return null;
         }
     }

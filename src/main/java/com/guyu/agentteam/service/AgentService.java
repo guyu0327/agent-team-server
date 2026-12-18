@@ -18,7 +18,10 @@ import com.guyu.agentteam.repository.ModelPresetRepository;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 @Service
@@ -77,11 +80,14 @@ public class AgentService {
     }
 
     /**
-     * 级联清理：单聊会话整个删除；群聊移除该成员，群空了则删群。
+     * 级联清理：单聊会话整个删除；群聊移除该成员，剩余成员不足 2 人（含空群）则整群解散（含聊天记录）。
+     *
+     * @return 因成员不足而解散的群聊名，供前端 toast 提示用户
      */
     @Transactional
-    public void delete(String id) {
+    public List<String> delete(String id) {
         Agent a = find(id);
+        List<String> dissolved = new ArrayList<>();
         for (ConversationMember m : members.findByAgentId(id)) {
             Conversation conv = conversations.findById(m.getConversationId()).orElse(null);
             if (conv == null) {
@@ -96,7 +102,9 @@ public class AgentService {
                     conv.setHostAgentId(null);
                     conversations.save(conv);
                 }
-                if (members.findByConversationIdOrderByCreatedAtAsc(conv.getId()).isEmpty()) {
+                if (members.findByConversationIdOrderByCreatedAtAsc(conv.getId()).size() < 2) {
+                    // 剩 1 人（或空群）无法再成群：整群解散，群名留给前端提示
+                    dissolved.add(conv.getName());
                     deleteConversation(conv);
                 }
             }
@@ -105,10 +113,42 @@ public class AgentService {
         agentMemories.deleteAllByAgent(id);
         // 名下定时任务级联取消：否则被删的编排者名下协作任务还会到点触发
         scheduledTasks.cancelAllForOwner(id);
+        return dissolved;
     }
 
     private Agent find(String id) {
         return agents.findById(id).orElseThrow(() -> ApiException.notFound("智能体不存在"));
+    }
+
+    /**
+     * 删除前影响面：该智能体仍在场的单聊/群聊数量，以及删除后成员将不足 2 人的群聊名单
+     * （这些群会随删除一并解散，含聊天记录），前端据此在确认框提示删除后果。
+     */
+    public Map<String, Object> usage(String id) {
+        find(id);
+        long singles = 0;
+        long groups = 0;
+        List<String> dissolves = new ArrayList<>();
+        for (ConversationMember m : members.findByAgentId(id)) {
+            Conversation conv = conversations.findById(m.getConversationId()).orElse(null);
+            if (conv == null) {
+                continue;
+            }
+            if ("single".equals(conv.getType())) {
+                singles++;
+            } else if ("group".equals(conv.getType())) {
+                groups++;
+                // 本人是成员：删后剩 = 群人数 - 1，< 2 即群人数 ≤ 2，删除即解散
+                if (members.findByConversationIdOrderByCreatedAtAsc(conv.getId()).size() <= 2) {
+                    dissolves.add(conv.getName());
+                }
+            }
+        }
+        Map<String, Object> result = new HashMap<>();
+        result.put("singles", singles);
+        result.put("groups", groups);
+        result.put("dissolves", dissolves);
+        return result;
     }
 
     private void validate(AgentUpsertRequest req) {

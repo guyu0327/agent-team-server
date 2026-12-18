@@ -44,6 +44,7 @@ AI 智能体团队系统的后端。基于 [AgentScope Java] 的 ReAct 循环实
 ### 文件工具（沙箱）
 - 所有智能体（含普通单聊直答）都运行在 ReAct 循环上，文件能力来自 AgentScope harness 的 `FilesystemTool`：`read_file` / `write_file` / `edit_file` / `grep_files` / `glob_files` / `list_files`，另有 `execute` 终端命令工具（Windows 下为 cmd）
 - 沙箱 = 主工作区目录 + 白名单目录 + 会话授权目录：相对路径解析到主工作区；绝对路径必须落在允许范围内，越界请求会返回错误说明供模型自行纠正；Windows 多盘符按路径自动路由到对应文件系统
+- 会话工作区（群聊）：群聊可指定专属工作区目录（建群时传 `workspace` 或 `PUT /api/conversations/{id}/workspace`，`conversations.workspace` 列）——该群的相对路径基准与沙箱首根切换为会话工作区（全局主工作区与白名单仍可按绝对路径访问），execute 的 working_directory、`view_image` 相对路径与文件卡片打开路径同口径；目录由后端校验（禁安装目录）并自动创建；群名未被手动改过（`title_custom=false`）时设置/更换工作区自动跟随目录名，AI 自动命名让位；分叉群聊继承源群工作区。工作区级配置随目录生效：根目录 `AGENTS.md` 每回合现读注入为项目协作指令（单聊/群聊成员/编排者委派同享，编排者随协作目标动态切换；未设会话工作区时读全局主工作区根目录的；超长截断保头部并记日志，与用户最新明确要求冲突以用户为准），根目录 `.agents/skills` 下的技能自动对全体成员生效且同名遮蔽全局（`scope.json` 可停用或收窄为成员白名单，见「智能体技能」）
 - 会话授权：用户在聊天输入框附加文件/文件夹后，该路径自动对本会话开放读写（`conversation_file_grants` 表）；编排者建群时会把发起会话的授权复制一份到项目群（两份副本互相独立），文件工具的作用域全程跟随当前协作目标会话，群内撤销立即生效
 - 通过 `PUT /api/settings/workspace` 运行时修改全局沙箱，立即生效，重启不丢（持久化于 `app_settings` 表）；主工作区与白名单目录禁止设到应用安装目录内（含同机其他副本的安装目录——重装/卸载会清空该目录），违规保存返回 400，存量违规配置在启动检查时记运行日志警告
 - 文件/目录选择：桌面壳调用系统资源管理器原生对话框，前端拿到真实路径后交给后端
@@ -67,12 +68,13 @@ AI 智能体团队系统的后端。基于 [AgentScope Java] 的 ReAct 循环实
 - 历史列表：`GET /api/conversations?archived=true`，可选 `agentId` 过滤与其相关的会话（单聊命中或群聊含该成员）
 
 ### 上下文压缩（滚动摘要）
-- 注入模型的总量有字符预算（默认 5 万，K 单位设置范围 20K-500K，`app_settings` 的 `context.compression` 持久化，`GET/PUT /api/settings/context-compression` 读写）：回合开始时按总注入量达到预算 90% 则触发压缩——总注入量优先取会话实测锚点（`conversations.last_context_tokens`，V37 迁移：每次模型调用以 provider usage 的真实 prompt_tokens 覆盖，压缩成功/图片已阅/清空会话后失效回落），无锚点按字符估算（系统提示词 + 工具定义 + 拼装输入的真实字符，图片按每张 ≈1200 token 计入），与前端上下文指示条同一口径——把水位线之后较旧的一段消息连同旧摘要一起，用回复智能体自己的模型纯文本调用压缩成一份完整新摘要，水位线推进；摘要拼进智能体 system prompt（「会话早期历史摘要」），近期消息保留原文
+- 注入模型的总量有预算（token 口径，`app_settings` 的 `context.compression` 持久化，`GET/PUT /api/settings/context-compression` 读写）：生效预算常驻按 min(用户设置预算, 会话当前模型的官方上下文窗口)（目录 `ctx`）取小——用户设 200K、模型 1M 时按 200K 走，模型窗口更小（如 128K）时按窗口走、自动提前压缩防溢出，模型未收录回落用户设置预算（默认 100K，K 单位设置范围 50K-1000K）；指示条 payload、触发判定与保留段切分共用同一生效值。回合开始时按总注入量达到预算 90% 则触发压缩——总注入量优先取会话实测锚点（`conversations.last_context_tokens`，V37 迁移：每次模型调用以 provider usage 的真实 prompt_tokens 覆盖，压缩成功/图片已阅/清空会话后失效回落），无锚点按字符估算（系统提示词 + 工具定义 + 拼装输入的真实字符，图片按每张 ≈1200 token 计入），与前端上下文指示条同一口径——把水位线之后较旧的一段消息连同旧摘要一起，用回复智能体自己的模型纯文本调用压缩成一份完整新摘要，水位线推进；摘要拼进智能体 system prompt（「会话早期历史摘要」），近期消息保留原文
 - 压缩在后台执行、不阻塞回合：`compress_start` / `compress_end` 事件显性化起止（前端指示条转圈跟随全程），本轮回复按预算截断历史先行，新摘要下一轮生效
 - 摘要与水位线持久化于 `conversations.context_digest` / `digest_watermark`（V5 迁移），重启不丢；单聊、群聊、编排协作、自由讨论共用同一条注入路径，自动生效
 - 压缩失败（模型调用异常/超时）自动降级为按预算纯截断（从最新往回取）并进入 10 分钟暂缓期，只记日志不阻塞回复，暂缓期后自动重试；`compress_end`（`ok=false`）带回最近一次失败原因供前端展示；最新一条消息（本轮用户消息）无论多大都保留
 - 图片已阅：用户消息中的图片只在首次回复时注入视觉块，回合完整走完（未被终止）后自动标记 consumed（附件 JSON），后续轮次降级为文字注记「[图片·已阅]」，大幅降低视觉 token 消耗；图片文件与前端气泡展示不受影响
 - `view_image` 工具：全部智能体可用，按路径把沙箱内（主工作区 + 白名单 + 会话授权）的图片重新注入为视觉块，用于重看已阅历史图片或查看工作区图片（png/jpg/jpeg/gif/webp/bmp，≤8MB）；压缩事件记入运行日志新类型 `compact`
+- 视觉门控：会话当前模型在目录中标注纯文本（`m: []`）时，注入前剥掉用户消息里的图片视觉块（`Msg.withContent` 原地换内容，署名/角色元数据保留；附件文字注记保留，模型需要时可经 `view_image` 读取）；官方未标模态（`m` 省略）或未收录的模型维持原行为照发——指示条/触发判定与正式注入共用同一剥离，口径不分叉
 
 ### 智能体长期记忆（agent_memories）
 - 基于 AgentScope 的 `LongTermMemory` 接口以 **AGENT_CONTROL** 模式接入：框架自动给智能体注册 `recordToMemory` / `retrieveFromMemory` 两个工具，记什么、何时取回完全由智能体在 ReAct 循环中自行决定（用户分享偏好、背景、重要事实或明确要求记住时写入）
@@ -104,8 +106,9 @@ AI 智能体团队系统的后端。基于 [AgentScope Java] 的 ReAct 循环实
 - 技能 = 一份 Markdown 能力文档：`data/skills/<skillId>/SKILL.md`（frontmatter `name` / `description` + 正文，可附带脚本/模板等辅助文件），技能页 CRUD（`/api/skills`），改技能即时生效无需重启
 - 注入链路：单聊/群聊/任务/讨论成员、编排者、协作中被 `delegate` 成员三条构建路径都会把技能目录（ID+名称+描述）注入系统提示，智能体按需自行加载正文；编排者与主持人判定轮、上下文压缩轮不注入
 - 使用范围：`agents.skill_ids`（V14 迁移）记录绑定，支持「全局」（所有智能体含新建的都可用，运行时即时生效）或逐智能体勾选（`PUT /api/skills/{skillId}/scope`）；智能体编辑表单与技能页共用同一绑定数据源，求并集生效
-- 自助安装：`install_skill` 工具（受控审批卡片展示技能名/描述/正文与辅助文件清单，批准后写入技能库并默认自动启用到发起安装的智能体，下一轮生效）；同一轮并行安装曾互相覆盖绑定，现 `install_skill` / `create_team` / `add_member` 等写操作标记 `concurrencySafe=false` 串行执行（`delegate` 成员协作仍并行）；重复 ID/重名在弹卡前即拦截
-- `list_skills` 工具（只读）：输出每个技能的名称/描述、辅助文件清单（过滤 `.git` 等版本库元数据）、启用智能体数与「是否包含自己（含你/不含你）」标注（按库内最新绑定判断，同轮刚安装也能反映），帮助智能体判断技能可用性
+- 工作区级技能：会话工作区根目录 `.agents/skills`（存在才扫）在扫描根中优先级最高，技能默认对该会话全体成员生效（免配置，挂载明细记运行日志），同名技能（frontmatter `name`）遮蔽 `.agents` 与厂商目录的全局版本——项目专用技能放工作区即用；技能目录内 `scope.json` 定使用范围（与全局技能同一套逻辑）：缺省/开启 = 全体成员可用，关闭（`agents` 数组存在或旧形状 `global:false`）= 按 `agents` 选中成员生效，空数组 = 无人可用（有人选就算生效，没人选就算不生效，运行时挂载判定与详情页同口径）。技能页「项目」视图按项目工作区分组展示（`GET /api/skills/projects`，工作区 → 群名 + 成员列表），技能项带工作区编码 ID（`ws.<base64url(工作区路径)>.<目录名>`）复用既有详情/编辑/删除/使用范围路由原地操作，`global` 字段即开关位（true=全体成员），详情另带 `members`（候选成员）与 `scopeAgents`（选中清单）供「可用成员」芯片点选；全局视图保持原平铺列表
+- 自助安装：`install_skill` 工具（受控审批卡片展示技能名/描述/正文与辅助文件清单，批准后写入技能库并默认自动启用到发起安装的智能体，下一轮生效；`target=workspace` 时安装进当前会话工作区 `.agents/skills`——弹卡即列出目标位置，预检目录冲突与重名，安装后默认对工作区全体成员生效）；`POST /api/skills/workspace-install` 从全局技能库批量复制到指定工作区（仅限已注册工作区、单批 ≤20、目标已存在或重名整批拒绝，复制跳过 `scope.json` 保持默认全量生效）；同一轮并行安装曾互相覆盖绑定，现 `install_skill` / `create_team` / `add_member` 等写操作标记 `concurrencySafe=false` 串行执行（`delegate` 成员协作仍并行）；重复 ID/重名在弹卡前即拦截
+- `list_skills` 工具（只读）：输出每个技能的名称/描述、辅助文件清单（过滤 `.git` 等版本库元数据）、启用智能体数与「是否包含自己（含你/不含你）」标注（按库内最新绑定判断，同轮刚安装也能反映）；尾部附当前会话工作区技能清单（目录 + 逐条标注对本智能体是否生效），帮助智能体判断技能可用性
 - 辅助文件：`install_skill` 可选 `files` 参数多文件安装（路径白名单校验防穿越）；技能详情页可查看清单并直达所在文件夹
 
 ### 联网工具（web_search / fetch_webpage）
@@ -160,6 +163,16 @@ AI 智能体团队系统的后端。基于 [AgentScope Java] 的 ReAct 循环实
 - 思考全文随回复持久化到 `messages.thinking`（V16 迁移，独立字段，单条 2 万字符截断）：逐段 drain——每段发言携带其前面的思考；正文为空的段落也会先落思考再收段，不跨段泄漏；`reply_end` 事件附带 `thinking` 供前端补全
 - 边界设计：思考不进对话上下文——历史注入只拼 `content`，图片已阅、上下文压缩、多智能体历史合并均不受影响；普通模型无思考输出，全链路显示不受影响
 
+### 模型预设与能力目录（models.dev 快照）
+- 预设模型列表：一条预设 = 一个供应商连接 + 有序模型列表（`preset_models`，V38）+ 默认调用模型点选（`preset_default_model`，V39）；`POST /api/model-presets/fetch-models` 按表单当前值（可未保存）从服务商 API 拉取可用模型——OpenAI 兼容 `GET /models`（Bearer）、Anthropic `GET /v1/models`（x-api-key + 版本头）、Gemini `GET /v1beta/models`（x-goog-api-key，仅保留支持 generateContent 的），文生图协议不适用；调用模型按「会话点选（须在列表内）→ 预设默认 → 列表第一个」三级回落
+- 会话级切换：`conversations.model_name` / `reasoning_effort`（V40/V41），`PUT /api/conversations/{id}/model` 一次改一个字段（null=保持不变，空串=清除回落预设）；`ModelRequest` 携带 modelName/reasoningEffort 贯穿单聊链路（编排者轮与成员直答同源生效），档位统一五档（low/medium/high/xhigh/max），按协议换算思考参数
+- 推理档位能力目录：`ModelCatalog` 双层快照——用户数据目录 `data/catalog/models-catalog.json`（运行时刷新产物，Electron 传 `--app.catalog.dir` 定位）优先，jar 内置 `catalog/models-catalog.json`（`scripts/update_model_catalog.py` 发版时生成）兜底；对 models.dev `api.json` 按第一方供应商白名单瘦身（推理模型 + 支持文本输入的非推理模型，effort 档位 ∩ 五档、budget_tokens 取区间、尾缀剥离归并），「仅 toggle 无档位」条目丢弃；条目字段：`r` 推理标记 / `e` 档位集 / `b` 预算区间 / `ctx` `out` 上下文与最大输出 token 上限 / `m` 除文本外输入模态（空表=官方标纯文本，省略=官方未标模态数据） / `tc` 工具调用 / `t` 温度标注 / `rd` 发布日期 / `pi` `po` 每百万 tokens 输入输出价格（官方未标均省略）——归并规则：上限取最大、模态取并集、工具调用 true 优先、温度 false 优先（硬约束）、发布日期取最新（价格跟随发布日期最新的变体），Java `transform` 与生成脚本同款规则
+- 启动刷新：`ModelCatalogRefresher` 启动后异步检查 TTL（7 天），到期才拉取；拉取全程 60 秒硬死线——实测 JDK `HttpRequest.timeout` 只管到响应头，body 阶段断流会永久挂起，故 send 之外再套 `Future.get` 超时 `cancel(true)`；CAS 防并发重入、网络 I/O 全程在锁外（持锁联网会把 lookup/status 拖死、阻塞全部对话建模型路径）；失败静默保留旧数据，临时文件 + 原子替换写盘、内存热替换
+- 查找规则：小写精确匹配；网关/中转命名（`某某/deepseek-flash` 等）剥掉首段「vendor/」前缀查裸名（预设模型列表普遍携带网关路由前缀）；未命中按尾缀剥离规则（8 位日期 / -preview / -customtools / -latest，可叠加）从模型名派生候选键逐级回查（带日期变体因此命中基础条目）；不做目录 id 的前缀扫描（同前缀不同模型互不误伤）；目录未命中回落正则分代推导，两路都未识别按未知模型保守处理
+- 接口：`GET /api/model-catalog/status`（条数/生成日/是否运行时快照）、`GET /api/model-catalog/entries`（全量条目按 id 字典序，含 token 上限/模态/工具/温度全字段，供规格库页表格展示）、`POST /api/model-catalog/refresh`（立即刷新，失败抛 502 短消息）、`POST /api/model-catalog/reset`（删除运行时快照回落内置）；`GET /api/model-presets/{id}/effort-capability?model=`（返回 recognized/reasoning/levels，会话切换器灰显与降弱提示依据，目录优先正则兜底）
+- Gemini 3/4 代按 `thinkingLevel` 档位适配（`GeminiLevelChatFormatter` / `GeminiLevelMultiAgentFormatter`），2.5 代仍走 thinkingBudget 预算
+- 目录事实的运行时消费：`AgentModelFactory` 出线适配——官方标不接受温度（`t: false`）的模型不下发用户温度（硬约束，发了即 400/被忽略）；官方最大输出（`out`）抬升框架默认 4096（统一封顶 128K 防稀奇大值撞严格网关硬校验；Anthropic 思考分支与抬升值取小、保底不低于「思考预算+1K」）；`ContextCompressionService` 压缩预算取小规则与 `ConversationStreamSupport` 视觉门控见「上下文压缩」一节；`effort-capability` 对目录未收录的宽容家族（deepseek/qwen/minimax/glm，含网关前缀命名）放行五档，与出线透传行为同源
+
 ### 定时任务（scheduled_tasks）
 - 任务模型：名称 + 内容 + 触发方式（`once` 单次 runAt / `daily` 每天 timeOfDay / `weekly` 每周 timeOfDay+daysOfWeek（1=周一…7=周日）/ `interval` 每 intervalMinutes 分钟），不引入 cron，字段结构化由后端校验（V7 迁移）；任务类型 `mode`：`normal` 普通（智能体独立执行，绑定其任务线程）/ `collab` 协作（主导智能体拉协作成员建任务项目群，成员必选，V9 迁移；发起者即该群编排者，任意智能体可当主导）；`catch_up` 开关控制错过的单次任务启动后 24h 内是否补发，默认不补发（补发关闭时错过的任务直接转 done 并记日志）
 - 会话绑定：无协作成员 → 智能体专属任务线程（`category=task` 单聊，同智能体多任务共用一条，消息带 `task_id`/`task_name` 打标供筛选）；有协作成员 → 任务项目群（`category=task` 群聊「任务：名称」，触发时成员一起执行）；任务全部删光的会话不再出现在任务页
@@ -196,7 +209,7 @@ AI 智能体团队系统的后端。基于 [AgentScope Java] 的 ReAct 循环实
 ## 功能特性
 
 - 用户 / 智能体 / 模型预设 / 会话 / 消息完整 REST API
-- 单聊、群聊、群成员管理、解散、置顶、重命名、已读未读；群聊重置（`POST /{id}/reset`，按原群名/成员/聊天模式重建新群，旧群归档）；删除/解散/重置/开始新会话统一下沉为会话归档（历史会话），可恢复或彻底删除
+- 单聊、群聊、群成员管理、解散、置顶、重命名、已读未读；群聊重置（`POST /{id}/reset`，按原群名/成员/聊天模式重建新群，旧群归档）；删除/解散/重置/开始新会话统一下沉为会话归档（历史会话），可恢复或彻底删除；删除智能体前可查影响面（`GET /api/agents/{id}/usage`：在场的单聊/群聊数量与将连带解散的群名单），删除响应带 `dissolved` 名单——删除智能体或群成员导致群聊剩余不足 2 人时整群自动解散（含聊天记录，照常归档）
 - OpenAI 兼容模型接入：每个智能体可关联不同预设、独立温度与角色设定；预设支持一键测试连接与批量应用到多个智能体，新建智能体可由一句话加指定对话模型自动生成基础配置
 - 文生图：预设按协议分类（对话 / DashScope 文生图 / OpenAI Images 文生图），智能体绑定图像预设即获得 `generate_image` 工具，图片落工作区并在气泡中展示
 - 智能体技能：Markdown 技能文档（可带辅助文件）按目录管理，全局或逐智能体启用，三条构建链路注入系统提示；智能体可用 `install_skill`（审批后落库并默认自启用）与 `list_skills` 自助扩展能力
@@ -301,9 +314,9 @@ AI 智能体团队系统的后端。基于 [AgentScope Java] 的 ReAct 循环实
 | `/api/user` | 当前用户（老板）信息 |
 | `/api/agents` | 智能体 CRUD、一句话自动生成基础配置（`POST /auto-fill`，`{prompt, presetId}` 结构化输出名称/头像/分组/简介/系统提示词/温度，仅对话预设；结构化输出强制走合成工具路径——框架默认的原生 json_schema 会被部分兼容供应商无视、回普通文本且兜底不触发，工具调用对所有供应商稳定；未拿到结构化结果时模型原文全量落运行日志）、长期记忆查看/清空（`/{id}/memories`） |
 | `/api/model-presets` | 模型预设 CRUD、测试连接（`POST /test`，用表单当前值发一条真实消息验证连通性，仅对话协议，密钥留空回落已存密钥）、批量应用到智能体（`POST /{id}/apply-agents`，对话预设写 `presetId`、文生图预设写 `imagePresetId`） |
-| `/api/conversations` | 会话、消息、SSE 流式回复、会话文件授权（`/{id}/files`）、受控操作审批（`/{id}/op-grant`）与工具授权开关（`PUT/DELETE /{id}/op-grants/{opType}`）、群聊编排者设置（`PUT /{id}/host`）、历史会话归档/恢复（`/{id}/archive`、`/{id}/restore`）、群聊重置（`/{id}/reset`） |
+| `/api/conversations` | 会话、消息、SSE 流式回复、会话文件授权（`/{id}/files`）、受控操作审批（`/{id}/op-grant`）与工具授权开关（`PUT/DELETE /{id}/op-grants/{opType}`）、群聊编排者设置（`PUT /{id}/host`）、群聊工作区（`PUT /{id}/workspace`）、历史会话归档/恢复（`/{id}/archive`、`/{id}/restore`）、群聊重置（`/{id}/reset`） |
 | `/api/tasks` | 定时任务 CRUD（`GET` 按会话分组、`POST` 创建、`PUT /{taskId}` 更新含暂停恢复、`DELETE /{taskId}`）、`/{taskId}/run` 立即执行一次、`/conversation/{id}` 会话任务列表、`/conversations` 任务会话列表（仅还剩任务的）、`/restore/{conversationId}` 从历史归档恢复任务 |
-| `/api/skills` | 技能 CRUD（`GET` 列表 / `GET /{skillId}` 详情含辅助文件 / `POST` 新建 / `PUT /{skillId}` 更新 / `DELETE /{skillId}` 删除）、使用范围（`PUT /{skillId}/scope`：全局或逐智能体勾选） |
+| `/api/skills` | 技能 CRUD（`GET` 列表 / `GET /{skillId}` 详情含辅助文件 / `POST` 新建 / `PUT /{skillId}` 更新 / `DELETE /{skillId}` 删除）、使用范围（`PUT /{skillId}/scope`：用户级全局或逐智能体勾选；工作区技能 `global:false` + `agents` 选中成员清单，空 = 无人可用）、项目视图（`GET /projects`：按工作区分组含成员列表）、工作区安装（`POST /workspace-install`：从全局技能库批量复制到已注册工作区） |
 | `/api/fs` | 图片内容读取（气泡缩略图数据源，只读） |
 | `/api/asr/stream` | 实时语音转写 WebSocket（桥接讯飞流式听写） |
 | `/api/wechat` | 微信 iLink 通道：连接状态（`GET /status`）、扫码登录（`POST /login` 发起、`GET /login/status` 轮询、`POST /login/verify` 配对码、`POST /login/cancel` 取消）、断开（`POST /disconnect`）、重置会话（`POST /reset`，旧会话归档、绑定迁移新会话）、通道设置（`GET/PUT /settings`） |

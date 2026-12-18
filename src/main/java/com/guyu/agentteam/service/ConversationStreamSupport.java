@@ -17,6 +17,7 @@ import com.guyu.agentteam.repository.ModelPresetRepository;
 import com.guyu.agentteam.service.tool.ImageGenerationTools;
 import com.guyu.agentteam.service.tool.WebTools;
 import com.guyu.agentteam.service.tool.WorkspaceFileTools;
+import com.guyu.agentteam.service.orchestration.ModelCatalog;
 import io.agentscope.core.agent.accumulator.TextAccumulator;
 import io.agentscope.core.message.AssistantMessage;
 import io.agentscope.core.tool.Toolkit;
@@ -54,6 +55,8 @@ import java.util.concurrent.atomic.AtomicReference;
 /** 普通回复与编排回复共用的 SSE 发送和消息持久化逻辑 */
 @Service
 public class ConversationStreamSupport {
+
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(ConversationStreamSupport.class);
 
     private final ObjectMapper mapper = Json.mapper();
 
@@ -158,6 +161,59 @@ public class ConversationStreamSupport {
         return n;
     }
 
+    /**
+     * 会话当前模型是否支持图片输入：目录命中时按官方 modalities.input 判定（不含 image 即不支持）；
+     * 模型未收录目录、官方未标模态（inputMods=null）、预设缺失或回复方为空一律视为支持
+     * （维持原行为照发，测试连接实测兜底）。会话当前模型解析与出线同源：
+     * 会话级点选须仍在回复方预设模型列表内，否则预设默认模型。
+     */
+    public boolean modelSupportsVision(Conversation conv, Agent modelOwner) {
+        if (modelOwner == null) {
+            return true;
+        }
+        Optional<ModelPreset> preset = presetOf(modelOwner);
+        if (preset.isEmpty()) {
+            return true;
+        }
+        String picked = conv.getModelName() == null ? "" : conv.getModelName().trim();
+        String modelName = picked.isEmpty() || !preset.get().modelList().contains(picked)
+                ? preset.get().resolveDefaultModel()
+                : picked;
+        ModelCatalog.Entry c = ModelCatalog.lookup(modelName);
+        return c == null || c.inputMods() == null || c.inputMods().contains("image");
+    }
+
+    /**
+     * 视觉门控剥离：会话当前模型不支持图片输入时剥掉注入消息里的图片视觉块
+     * （withContent 原地换内容，署名/角色等元数据保留；纯图消息不存在——用户消息的附件注记文本必在）。
+     * 文本注记不受影响：模型仍知道图片存在与路径，需要时可调用 view_image 工具读取
+     * （工具返回的图片不经此门控）。指示条/触发判定与正式注入共用同一剥离——
+     * 剥掉的图不计入注入估算，两边口径一致。
+     */
+    public List<Msg> visionFilteredInput(Conversation conv, Agent modelOwner, List<Msg> input) {
+        if (input == null || input.isEmpty() || modelSupportsVision(conv, modelOwner)) {
+            return input;
+        }
+        List<Msg> out = new ArrayList<>(input.size());
+        boolean stripped = false;
+        for (Msg m : input) {
+            if (!m.hasContentBlocks(ImageBlock.class)) {
+                out.add(m);
+                continue;
+            }
+            List<ContentBlock> kept = new ArrayList<>(m.getContent().size());
+            for (ContentBlock b : m.getContent()) {
+                if (b instanceof ImageBlock) {
+                    stripped = true;
+                    continue;
+                }
+                kept.add(b);
+            }
+            out.add(kept.isEmpty() ? m : m.withContent(kept));
+        }
+        return stripped ? out : input;
+    }
+
     /** 注入量的 token 估算拆分：{系统提示词等固定部分, 对话历史}（压缩摘要与图片视觉块计入历史侧） */
     public long[] tokenParts(String conversationId, String sysPrompt, List<Msg> input) {
         String digestBlock = compression.promptBlock(conversationId);
@@ -176,22 +232,18 @@ public class ConversationStreamSupport {
         return new long[]{sysTok, msgsTok};
     }
 
-    /** 回合开始时推送本轮注入上下文的 token 估算量与压缩预算（context_size 事件），前端输入区常驻显示「离压缩还有多远」 */
-    public void sendContextSize(SseEmitter emitter, Conversation conv, String sysPrompt, List<Msg> input) {
-        long[] toks = tokenParts(conv.getId(), sysPrompt, input);
-        sendContextSize(emitter, conv, toks, 0, null);
-    }
-
-    /** 指定分项估算与实测锚点的指示条推送：回合开始传 anchorOverride=null 读会话持久化锚点，模型调用结束后传本次实测值实时刷新 */
-    public void sendContextSize(SseEmitter emitter, Conversation conv, long[] estParts, long toolDefsTokens, Long anchorOverride) {
+    /** 指定分项估算与实测锚点的指示条推送：回合开始传 anchorOverride=null 读会话持久化锚点，模型调用结束后传本次实测值实时刷新。
+     *  压缩预算为会话生效值（用户设置与模型窗口取小），modelOwner=回复方智能体（其预设定模型，可为 null 回落用户预算） */
+    public void sendContextSize(SseEmitter emitter, Conversation conv, Agent modelOwner,
+                                long[] estParts, long toolDefsTokens, Long anchorOverride) {
         Long anchor = anchorOverride != null ? anchorOverride : conv.getLastContextTokens();
         send(emitter, "context_size", contextSizePayload(conv.getId(), estParts[0], toolDefsTokens, estParts[1],
-                anchor, compression.load().budgetChars()));
+                anchor, compressionBudget(conv, modelOwner)));
     }
 
-    /** 压缩预算（token 口径）读取：SSE payload 与 REST 诊断共用 */
-    public int compressionBudget() {
-        return compression.load().budgetChars();
+    /** 会话生效压缩预算（token 口径）：用户设置与模型窗口取小（见 ContextCompressionService.effectiveBudgetTokens），SSE payload 与 REST 诊断共用 */
+    public int compressionBudget(Conversation conv, Agent modelOwner) {
+        return (int) compression.effectiveBudgetTokens(conv, modelOwner);
     }
 
     /**
@@ -465,10 +517,17 @@ public class ConversationStreamSupport {
 
     private static final class InFlightSegment {
         final String agentId;
+        /** 任务轮标记：任务触发的回合才非空，重放 reply_start 时带回给观察者（任务页「进行中」状态恢复） */
+        final String taskId;
         final StringBuilder text = new StringBuilder();
 
         InFlightSegment(String agentId) {
+            this(agentId, null);
+        }
+
+        InFlightSegment(String agentId, String taskId) {
             this.agentId = agentId;
+            this.taskId = taskId;
         }
     }
 
@@ -502,7 +561,8 @@ public class ConversationStreamSupport {
                 // 占位气泡出现，思考窗口结束，重放改由气泡内打字点接管
                 st.pendingAgent = null;
                 st.segments.put(String.valueOf(p.get("messageId")),
-                        new InFlightSegment(String.valueOf(p.get("agentId"))));
+                        new InFlightSegment(String.valueOf(p.get("agentId")),
+                                p.get("taskId") == null ? null : String.valueOf(p.get("taskId"))));
             }
             case "delta" -> {
                 InFlightSegment seg = st.segments.get(String.valueOf(p.get("messageId")));
@@ -594,9 +654,15 @@ public class ConversationStreamSupport {
                         MediaType.APPLICATION_JSON));
             }
             for (Map.Entry<String, InFlightSegment> e : st.segments.entrySet()) {
+                Map<String, Object> startPayload = new java.util.HashMap<>();
+                startPayload.put("messageId", e.getKey());
+                startPayload.put("agentId", e.getValue().agentId);
+                startPayload.put("conversationId", conversationId);
+                if (e.getValue().taskId != null) {
+                    startPayload.put("taskId", e.getValue().taskId);
+                }
                 emitter.send(SseEmitter.event().name("reply_start").data(
-                        Map.of("messageId", e.getKey(), "agentId", e.getValue().agentId,
-                                "conversationId", conversationId),
+                        startPayload,
                         MediaType.APPLICATION_JSON));
                 String text = e.getValue().text.toString();
                 if (!text.isEmpty()) {
@@ -635,15 +701,46 @@ public class ConversationStreamSupport {
         }
         String content;
         if (event.startsWith("coordination")) {
-            // 日志可读化：协调事件按 mode 区分「单聊任务 / 团队协作」，不再裸记事件名（此前单聊也显示成团队协作）
+            // 日志可读化：协调事件按 mode 区分「单聊任务 / 团队协作」，不再裸记事件名（此前单聊也显示成团队协作）。
+            // 开始带智能体名，结束补耗时与收尾方式——此前只有裸的「开始/结束」两行，看不出谁在干活、跑了多久、怎么收场
             String label = "task".equals(payload.get("mode")) ? "单聊任务"
                     : "team".equals(payload.get("mode")) ? "团队协作" : "任务";
-            content = label + (event.endsWith("start") ? "开始" : "结束");
+            String name = str(payload.get("agentName"));
+            String who = Str.isBlank(name) ? "" : "：" + name;
+            if (event.endsWith("start")) {
+                content = label + "开始" + who;
+            } else {
+                content = label + "结束" + who + coordinationEndTail(payload);
+            }
         } else {
             content = event;
         }
-        appLogs.record(type, str(payload.get("conversationId")), str(payload.get("agentId")),
-                content + (payload.get("agentName") == null ? "" : "（" + payload.get("agentName") + "）"));
+        appLogs.record(type, str(payload.get("conversationId")), str(payload.get("agentId")), content);
+    }
+
+    /** 结束行尾注：从负载取耗时与收尾方式（字段缺席就跳过——兼容不带增强字段的调用方） */
+    private static String coordinationEndTail(Map<?, ?> payload) {
+        List<String> parts = new ArrayList<>();
+        if (payload.get("durationMs") instanceof Number n && n.longValue() > 0) {
+            parts.add("耗时 " + humanDuration(n.longValue()));
+        }
+        String outcome = str(payload.get("outcome"));
+        if ("stopped".equals(outcome)) parts.add("用户中止");
+        else if ("watchdog".equals(outcome)) parts.add("总时长超限中止");
+        else if ("error".equals(outcome)) parts.add("失败");
+        else if ("completed".equals(outcome)) parts.add("正常完成");
+        return parts.isEmpty() ? "" : "，" + String.join("，", parts);
+    }
+
+    /** 毫秒 → 人话时长：1 分内按秒，1 小时内按分，超过进小时 */
+    static String humanDuration(long ms) {
+        long total = Math.round(ms / 1000.0);
+        if (total < 60) return total + " 秒";
+        long h = total / 3600;
+        long m = (total % 3600) / 60;
+        long s = total % 60;
+        if (h > 0) return h + " 小时" + (m > 0 ? " " + m + " 分" : "");
+        return m + " 分" + (s > 0 ? " " + s + " 秒" : "");
     }
 
     private static String str(Object o) {
@@ -797,25 +894,28 @@ public class ConversationStreamSupport {
      * 异常的排障描述：从外层异常逐层追到根因，每层带「类型: 消息」（消息为空只记类型）。
      * 消息给用户的是简短提示，日志靠它还原完整报错。
      */
+    /**
+     * 运行日志用的完整报错：异常链逐环（类型全名+完整消息，无截断）+ 根因完整堆栈。
+     * 日志给专业人士/AI 排障，必须含全部信息——此前 600 字截断曾把真正报错截掉。
+     */
     public static String errorDetail(Throwable e) {
         StringBuilder sb = new StringBuilder();
         for (Throwable t = e; t != null; t = t.getCause()) {
             if (sb.length() > 0) {
                 sb.append(" <- ");
             }
-            sb.append(t.getClass().getSimpleName());
+            sb.append(t.getClass().getName());
             String msg = t.getMessage();
             if (msg != null && !msg.isBlank()) {
                 sb.append(": ").append(msg);
-            }
-            if (sb.length() > 600) {
-                sb.append("…（已截断）");
-                break;
             }
             if (t.getCause() == t) {
                 break;
             }
         }
+        java.io.StringWriter sw = new java.io.StringWriter();
+        e.printStackTrace(new java.io.PrintWriter(sw));
+        sb.append('\n').append(sw);
         return sb.toString();
     }
 
@@ -1233,8 +1333,123 @@ public class ConversationStreamSupport {
      * 框架工具默认上限仅 5 分钟（TOTAL），超过即取消工具并把成员轮以中断异常收场——
      * 曾被误判成「协作已被用户终止」。放开到与成员轮上限（120 分钟）同量级；
      * 工具失败/到点不自动重试（maxAttempts=1），交给编排者决策。
+     * 普通工具的停滞另有 ToolWatch 看护（低于本上限即触发收尾），本上限实际只罩住长运行工具。
      */
     public static final Duration TOOL_CALL_TIMEOUT = Duration.ofMinutes(120);
+
+    /**
+     * 普通工具的单次停滞上限：网络/浏览器类工具挂起（墙外站点连不上、驱动无响应）曾把整轮
+     * 冻结到 TOOL_CALL_TIMEOUT（2 小时）才收场——看门狗当时按「工具执行期合法静默」无限豁免。
+     * 普通工具超过此限即不再豁免，看门狗按工具停滞收尾；delegate/ask_user/submit_plan 等
+     * 需要长时间等待（成员轮同步执行/用户答复/审批）的工具不受此限，仍归 TOOL_CALL_TIMEOUT 罩。
+     */
+    public static final Duration TOOL_STALL_LIMIT = Duration.ofMinutes(5);
+
+    /** 长运行工具：等待本身是正常语义（成员轮同步执行/等用户答复/等审批），不适用停滞上限 */
+    private static final Set<String> LONG_RUN_TOOLS = Set.of("delegate", "ask_user", "submit_plan");
+
+    public static boolean longRunTool(String tool) {
+        return tool != null && LONG_RUN_TOOLS.contains(tool);
+    }
+
+    /**
+     * 回合内工具运行观测：按 callId 记录每次工具调用的开始时刻、工具名与入参。
+     * 一方面把「哪个工具何时开始/带什么参数/跑了多久/结果如何」落进运行日志——此前工具执行
+     * 零日志，2026-12-14 早间定时任务卡死近两小时且无法定位卡在哪个工具；另一方面给空闲
+     * 看门狗提供豁免判定：普通工具停滞超过 TOOL_STALL_LIMIT 不再豁免。
+     */
+    public static final class ToolWatch {
+        private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(ToolWatch.class);
+
+        private static final class Call {
+            final String tool;
+            final long startMs;
+            final StringBuilder args = new StringBuilder();
+            boolean argsLogged;
+            Call(String tool, long startMs) { this.tool = tool; this.startMs = startMs; }
+        }
+
+        private final String convId;
+        private final ConcurrentHashMap<String, Call> active = new ConcurrentHashMap<>();
+
+        public ToolWatch(String convId) { this.convId = convId; }
+
+        /** TOOL_CALL_START：登记开始时刻并落日志（每个工具一条「开始」，出问题 grep 即知卡点） */
+        public void start(String callId, String tool) {
+            if (callId == null) callId = tool; // 兜底：无 id 时按工具名归并
+            active.put(callId, new Call(tool, System.currentTimeMillis()));
+            LOG.info("[tool:start] conv={} tool={} call={}", brief(convId), tool, brief(callId));
+        }
+
+        /** TOOL_CALL_DELTA / TOOL_CALL_END：累积入参，END 时落一行完整参数（日志不截断） */
+        public void onArgsEvent(io.agentscope.core.event.AgentEvent ev) {
+            if (ev instanceof io.agentscope.core.event.ToolCallDeltaEvent d && d.getDelta() != null) {
+                Call c = active.get(d.getToolCallId());
+                if (c != null) c.args.append(d.getDelta());
+            } else if (ev instanceof io.agentscope.core.event.ToolCallEndEvent e) {
+                Call c = active.get(e.getToolCallId());
+                if (c != null && !c.argsLogged) {
+                    c.argsLogged = true;
+                    LOG.info("[tool:args] conv={} tool={} args={}", brief(convId), c.tool, c.args.toString());
+                }
+            }
+        }
+
+        /** TOOL_RESULT_END：落耗时与结果状态（ERROR 时带完整错误文本，来自 chunkCallback 暂存的 errorTexts——
+         * 该回调会被框架 Toolkit.copy() 复制保留，对 MCP 等 emitter 类工具有效；普通 @Tool 的异常文本
+         * 进不了回调，由框架自身与各工具内部日志覆盖），解除登记 */
+        public void end(String callId, Object state, String errorText) {
+            Call c = callId == null ? null : active.remove(callId);
+            if (c == null) return;
+            long cost = System.currentTimeMillis() - c.startMs;
+            LOG.info("[tool:end] conv={} tool={} cost={}ms state={}", brief(convId), c.tool, cost, state);
+            if (errorText != null && !errorText.isBlank()) {
+                LOG.info("[tool:error] conv={} tool={} err={}", brief(convId), c.tool, errorText);
+            }
+        }
+
+        /** 回合重试前清残留：被取消的工具不会有 RESULT_END，留着会让看门狗永远豁免 */
+        public void clear() {
+            active.clear();
+        }
+
+        /**
+         * 看门狗下一次超时窗口：无工具在跑 → 常规空闲窗口 idle；普通工具在跑 → 只等到其
+         * 停滞上限余量（已超限立即返回 0）；只剩长运行工具（delegate/ask_user/submit_plan，
+         * 等待本身是语义）→ 永不超时。empty 表示永不。
+         */
+        public Optional<Duration> stallWait(Duration idle) {
+            Duration min = null;
+            boolean never = false;
+            long now = System.currentTimeMillis();
+            for (Call c : active.values()) {
+                if (longRunTool(c.tool)) { never = true; continue; }
+                Duration left = TOOL_STALL_LIMIT.minusMillis(now - c.startMs);
+                if (left.isZero() || left.isNegative()) return Optional.of(Duration.ZERO);
+                if (min == null || left.compareTo(min) < 0) min = left;
+            }
+            if (min != null) return Optional.of(min);
+            if (never) return Optional.empty();
+            return Optional.of(idle);
+        }
+
+        /** 停滞描述：普通工具超限时给出可行动的收尾文案，否则 null（按常规空闲超时表述） */
+        public String stallDescription() {
+            long now = System.currentTimeMillis();
+            List<String> stalled = new ArrayList<>();
+            for (Call c : active.values()) {
+                if (!longRunTool(c.tool) && now - c.startMs >= TOOL_STALL_LIMIT.toMillis()) stalled.add(c.tool);
+            }
+            return stalled.isEmpty() ? null
+                    : "工具 " + String.join("、", stalled) + " 执行超过 " + TOOL_STALL_LIMIT.toMinutes()
+                      + " 分钟仍未返回（可能网络或驱动挂起），按工具停滞上限收尾";
+        }
+
+        /** ID 全量落日志（null 占位）：会话/调用 ID 都很短，前缀截断会让 grep 关联不上 */
+        private static String brief(String s) {
+            return s == null ? "-" : s;
+        }
+    }
 
     public static ExecutionConfig toolCallExecutionConfig() {
         return ExecutionConfig.builder()
@@ -1252,22 +1467,27 @@ public class ConversationStreamSupport {
     /**
      * 回合流空闲看门狗：事件间隔超过空闲上限且没有工具在跑即按空闲超时收尾——模型/网关/传输层
      * 静默挂死不再白等整体上限。工具执行期的合法静默（长命令、ask_user/审批/计划确认的等待——
-     * 它们本身就是未结束的工具调用）由 toolRunning 豁免，工具结束事件到达后重新武装超时窗口。
-     * 必须接在维护 toolRunning 的 doOnNext 下游，保证超时函数读到最新状态。
+     * 它们本身就是未结束的工具调用）由 ToolWatch 豁免；普通工具的豁免只到 TOOL_STALL_LIMIT，
+     * 超限后按「工具停滞」收尾而不是陪工具挂到整体上限。必须接在维护 ToolWatch 的 doOnNext
+     * 下游，保证超时函数读到最新状态。
      */
     public static <T> reactor.core.publisher.Flux<T> idleGuard(
-            reactor.core.publisher.Flux<T> source, int idleMinutes,
-            java.util.function.Supplier<Boolean> toolRunning) {
+            reactor.core.publisher.Flux<T> source, int idleMinutes, ToolWatch watch) {
         java.time.Duration idle = java.time.Duration.ofMinutes(Math.max(1, idleMinutes));
         return source
                 // 首事件间隔与各事件后的间隔都按空闲上限计时；reactor 没有 Duration+Function 重载，
                 // 统一走 Publisher+Function（Mono.delay 即 Duration 计时）
                 .timeout(reactor.core.publisher.Mono.delay(idle),
-                        ev -> toolRunning.get()
-                                ? reactor.core.publisher.Mono.never()
-                                : reactor.core.publisher.Mono.delay(idle))
+                        ev -> {
+                            // 到点时读最新工具状态定窗口：无工具→idle；普通工具→停滞余量；仅长工具→永不等
+                            Optional<Duration> w = watch.stallWait(idle);
+                            return w.map(reactor.core.publisher.Mono::delay)
+                                    .orElseGet(reactor.core.publisher.Mono::never);
+                        })
                 .onErrorMap(java.util.concurrent.TimeoutException.class,
-                        e -> new RoundIdleTimeoutException("回合空闲超过 " + idleMinutes + " 分钟无活动"));
+                        e -> new RoundIdleTimeoutException(watch.stallDescription() != null
+                                ? watch.stallDescription()
+                                : "回合空闲超过 " + idleMinutes + " 分钟无活动"));
     }
 
     /**
@@ -1335,10 +1555,16 @@ public class ConversationStreamSupport {
         if (m.getWebActivity() != null || m.getBrowseActivity() != null || m.getToolActivity() != null) {
             persist(m);
         }
-        send(emitter, "reply_start", Map.of(
-                "messageId", m.getId(),
-                "agentId", agent.getId(),
-                "conversationId", conv.getId()));
+        Map<String, Object> startPayload = new java.util.HashMap<>();
+        startPayload.put("messageId", m.getId());
+        startPayload.put("agentId", agent.getId());
+        startPayload.put("conversationId", conv.getId());
+        if (tag != null && tag.taskId() != null) {
+            // 任务轮标记（任务触发的回合才有）：前端据此区分「定时任务执行中」与任务会话里的普通聊天
+            startPayload.put("taskId", tag.taskId());
+            startPayload.put("taskName", tag.taskName());
+        }
+        send(emitter, "reply_start", startPayload);
         seg.msg.set(m);
         seg.opened++;
     }
@@ -1587,6 +1813,14 @@ public class ConversationStreamSupport {
         return v == null || v.isBlank() ? null : v;
     }
 
+    /** 只读版 takeToolError：工具日志要完整错误文本，但不能动 UI 上报要用的那份（take 语义会拿走） */
+    public static String peekToolError(String callId, Map<String, String> errorTexts) {
+        if (callId == null) return null;
+        String v = errorTexts.get(callId);
+        return v == null || v.isBlank() ? null : v;
+    }
+
+
     /**
      * ask_user 的问答摘要并入工具入参（resultDigest 键）：end 上报时由 toolTarget 优先取用——
      * 折叠条目标从「首个问题」升级为完整问答过程（问题 → 用户回答/编排者代答），
@@ -1612,7 +1846,8 @@ public class ConversationStreamSupport {
                                  String conversationId, Agent agent) {
         toolkit.setChunkCallback((use, result) -> {
             try {
-                if (result == null || result.getState() != io.agentscope.core.message.ToolResultState.ERROR) {
+                if (result == null || result.getState() == null
+                        || !"ERROR".equals(result.getState().name())) {
                     return;
                 }
                 String text = resultTextOf(result.getOutput());
@@ -1635,20 +1870,23 @@ public class ConversationStreamSupport {
         });
     }
 
-    /** 工具结果块文本提取（错误原因在 TextBlock 里）；无文本返回占位 */
+
+    /** 工具结果块文本提取（错误原因在 TextBlock 里）；无文本返回占位。
+     * 存全量不截断：errorTexts 同一份供 [tool:error] 运行日志（要完整错误），
+     * UI 活动记录（toolActivity 的 payload/item）落库前自行截短，两层各取所需。 */
     private static String resultTextOf(java.util.List<io.agentscope.core.message.ContentBlock> output) {
         if (output == null || output.isEmpty()) {
             return "（无错误详情）";
         }
         StringBuilder sb = new StringBuilder();
         for (io.agentscope.core.message.ContentBlock b : output) {
-            if (b instanceof io.agentscope.core.message.TextBlock tb && sb.length() < 400) {
+            if (b instanceof io.agentscope.core.message.TextBlock tb) {
                 if (sb.length() > 0) sb.append("\n");
                 sb.append(tb.getText());
             }
         }
         String s = sb.toString().strip();
-        return s.isEmpty() ? "（无错误详情）" : ToolResultText.truncate(s, 500);
+        return s.isEmpty() ? "（无错误详情）" : s;
     }
 
     /**
@@ -1667,7 +1905,7 @@ public class ConversationStreamSupport {
     public void toolActivity(SseEmitter emitter, String conversationId, Agent agent, WebActivityLog log,
                              String tool, boolean start, io.agentscope.core.message.ToolResultState state,
                              Map<String, Object> input, String errorText) {
-        Map<String, Object> target = start ? null : toolTarget(tool, input);
+        Map<String, Object> target = start ? null : toolTarget(conversationId, tool, input);
         Map<String, Object> payload = new java.util.LinkedHashMap<>();
         payload.put("tool", tool);
         payload.put("phase", start ? "start" : "end");
@@ -1681,7 +1919,8 @@ public class ConversationStreamSupport {
             }
         }
         if (!start && errorText != null && !errorText.isBlank()) {
-            payload.put("errorText", errorText);
+            // UI 活动记录截短展示；完整错误已进 [tool:error] 运行日志
+            payload.put("errorText", ToolResultText.truncate(errorText, 500));
         }
         if (target != null) {
             payload.put("target", target.get("target"));
@@ -1701,7 +1940,7 @@ public class ConversationStreamSupport {
                 }
             }
             if (errorText != null && !errorText.isBlank()) {
-                item.put("errorText", errorText);
+                item.put("errorText", ToolResultText.truncate(errorText, 500));
             }
             if (target != null) {
                 item.put("target", target.get("target"));
@@ -1788,16 +2027,16 @@ public class ConversationStreamSupport {
      * openPath 为解析后的绝对路径，相对路径按主工作区根目录解析，前端点击用系统默认方式打开）；
      * 命令/提示词/名称类取原文摘要（截断 120 字符）。无可辨识目标返回 null。
      */
-    private Map<String, Object> toolTarget(String tool, Map<String, Object> input) {
+    private Map<String, Object> toolTarget(String conversationId, String tool, Map<String, Object> input) {
         if (input == null || input.isEmpty()) return null;
         String target = null;
         String openPath = null;
         switch (tool) {
             case "read_file", "write_file", "edit_file", "view_image" ->
-                    openPath = pathArg(input, "path");
-            case "list_files" -> openPath = pathArg(input, "path", "dir", "directory");
+                    openPath = pathArg(conversationId, input, "path");
+            case "list_files" -> openPath = pathArg(conversationId, input, "path", "dir", "directory");
             case "grep_files", "glob_files" -> {
-                openPath = pathArg(input, "path", "dir", "directory");
+                openPath = pathArg(conversationId, input, "path", "dir", "directory");
                 if (openPath == null) target = textArg(input, "pattern");
             }
             case "execute" -> target = firstNonBlank(textArg(input, "description"), textArg(input, "command"));
@@ -1853,15 +2092,15 @@ public class ConversationStreamSupport {
         return r;
     }
 
-    /** 取第一个存在的路径参数；相对路径按主工作区解析为绝对路径（打开用），返回 null 表示没有路径参数 */
-    private String pathArg(Map<String, Object> input, String... keys) {
+    /** 取第一个存在的路径参数；相对路径按会话生效主根（会话工作区优先）解析为绝对路径（打开用），返回 null 表示没有路径参数 */
+    private String pathArg(String conversationId, Map<String, Object> input, String... keys) {
         for (String key : keys) {
             Object v = input.get(key);
             if (v instanceof String s && !s.isBlank()) {
                 String raw = s.trim();
                 try {
                     Path p = Paths.get(raw);
-                    Path abs = p.isAbsolute() ? p : Paths.get(fileTools.primaryRoot()).resolve(p);
+                    Path abs = p.isAbsolute() ? p : Paths.get(fileTools.primaryRootFor(conversationId)).resolve(p);
                     return abs.normalize().toString();
                 } catch (Exception ignored) {
                     return null;

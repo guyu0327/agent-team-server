@@ -71,7 +71,7 @@ public class AgentAutoFillService {
         try (ReActAgent generator = ReActAgent.builder()
                 .name("agent-drafter")
                 .sysPrompt(SYSTEM_PROMPT)
-                .model(modelFactory.create(new Agent(), preset))
+                .model(modelFactory.createUtilityModel(new Agent(), preset))
                 .modelExecutionConfig(ConversationStreamSupport.modelCallExecutionConfig())
                 .build()) {
             Msg out = generator.call(List.of(UserMessage.builder().textContent(userText).build()), AgentDraftOut.class)

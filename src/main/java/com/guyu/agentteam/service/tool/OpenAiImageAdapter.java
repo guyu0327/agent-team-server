@@ -18,7 +18,7 @@ public class OpenAiImageAdapter extends AbstractImageAdapter {
     @Override
     public Result generate(ModelPreset preset, String prompt, String size) {
         ObjectNode body = MAPPER.createObjectNode()
-                .put("model", preset.getName())
+                .put("model", preset.resolveDefaultModel())
                 .put("prompt", prompt)
                 .put("size", size)
                 .put("n", 1);

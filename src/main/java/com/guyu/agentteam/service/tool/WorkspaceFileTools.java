@@ -29,6 +29,7 @@ import com.sun.jna.platform.win32.WinReg;
 import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -64,6 +65,7 @@ public class WorkspaceFileTools {
 
     private final SettingsStore store;
     private final ConversationFileGrantRepository grants;
+    private final com.guyu.agentteam.repository.ConversationRepository conversations;
     private final MessageRepository messages;
     /** 运行日志：工具失败落 error 类条目（报错分层——模型侧简短建议，日志留全量线索） */
     private final com.guyu.agentteam.service.AppLogService appLog;
@@ -102,12 +104,14 @@ public class WorkspaceFileTools {
 
     public WorkspaceFileTools(SettingsStore store,
                               ConversationFileGrantRepository grants,
+                              com.guyu.agentteam.repository.ConversationRepository conversations,
                               MessageRepository messages,
                               com.guyu.agentteam.service.AppLogService appLog,
                               @Value("${app.workspace.root:./workspace}") String defaultRootDir,
                               @Value("${app.install.dir:}") String installDirParam) {
         this.store = store;
         this.grants = grants;
+        this.conversations = conversations;
         this.messages = messages;
         this.appLog = appLog;
         this.defaultRoot = Paths.get(defaultRootDir).toAbsolutePath().normalize();
@@ -208,9 +212,45 @@ public class WorkspaceFileTools {
         for (Path guard : installDirs) {
             if (root.equals(guard) || root.startsWith(guard)) {
                 throw ApiException.badRequest(
-                        "主工作区不能设置在应用安装目录内（" + guard + "）：重装或卸载应用会清空该目录，请选择安装目录以外的位置");
+                        "工作区不能设置在应用安装目录内（" + guard + "）：重装或卸载应用会清空该目录，请选择安装目录以外的位置");
             }
         }
+    }
+
+    /**
+     * 会话工作区：目录规范化为绝对路径、禁落安装目录、不存在时自动创建，返回规范化绝对路径。
+     * 仅群聊支持（建群指定或群菜单修改），调用方负责类型校验。
+     */
+    public String normalizeConversationWorkspace(String raw) {
+        if (raw == null || raw.isBlank()) {
+            throw ApiException.badRequest("会话工作区目录不能为空");
+        }
+        Path root = Paths.get(raw.trim()).toAbsolutePath().normalize();
+        assertNotInsideInstallDir(root);
+        try {
+            Files.createDirectories(root);
+        } catch (IOException e) {
+            throw ApiException.badRequest("无法创建会话工作区目录：" + root + "（" + e.getMessage() + "）");
+        }
+        return root.toString();
+    }
+
+    /** 会话工作区目录（绝对路径）：未设置/空白/会话不存在返回 null（按全局主工作区处理） */
+    private Path conversationWorkspace(String conversationId) {
+        if (conversationId == null || conversationId.isBlank()) {
+            return null;
+        }
+        String ws = conversations.findById(conversationId)
+                .map(c -> c.getWorkspace())
+                .filter(w -> w != null && !w.isBlank())
+                .orElse(null);
+        return ws == null ? null : Paths.get(ws).toAbsolutePath().normalize();
+    }
+
+    /** 会话生效的主工作区根目录：设置了会话工作区则用它，否则全局主工作区 */
+    public String primaryRootFor(String conversationId) {
+        Path ws = conversationWorkspace(conversationId);
+        return ws != null ? ws.toString() : allowedRoots.get(0).toString();
     }
 
     @PostConstruct
@@ -576,9 +616,14 @@ public class WorkspaceFileTools {
         return allowedRoots.stream().skip(1).map(Path::toString).toList();
     }
 
-    /** 全局沙箱 + 会话授权合并后的允许根目录 */
+    /** 全局沙箱 + 会话工作区 + 会话授权合并后的允许根目录；会话工作区在首位（相对路径基准），未设置时全局主工作区在首位 */
     public List<Path> allowedRootsFor(String conversationId) {
-        List<Path> roots = new ArrayList<>(allowedRoots);
+        List<Path> roots = new ArrayList<>();
+        Path ws = conversationWorkspace(conversationId);
+        if (ws != null) {
+            roots.add(ws);
+        }
+        roots.addAll(allowedRoots);
         for (ConversationFileGrant g : conversationGrants(conversationId)) {
             try {
                 roots.add(Paths.get(g.getPath()).normalize());
@@ -603,13 +648,22 @@ public class WorkspaceFileTools {
      * 模型会拿任务触发的模式去套正常的聊天消息（如推测"用户只发了个时间戳"），产生幻觉。
      */
     public String promptNote(String conversationId, boolean background, boolean fromWechat) {
+        Path ws = conversationWorkspace(conversationId);
         StringBuilder sb = new StringBuilder("文件工具说明：沙箱内可使用 read_file（读取文本，支持 offset/limit 分页）、")
                 .append("grep_files（按内容搜索文件）、glob_files（按通配符查找文件）、list_files（列出目录内容）、")
-                .append("view_image（查看图片：把 png/jpg 等图片文件重新注入为可看的图像，适用于重看已阅的历史图片）。")
-                .append("相对路径相对于主工作区根目录 ").append(primaryRoot())
-                .append("；绝对路径允许当且仅当位于主工作区或白名单目录")
-                .append("。新生成的文件请统一保存到 files/ 目录下，按项目或功能建子目录归类")
-                .append("（如 files/市场调研/报告.md、files/代码/订单系统/），不要散落在主工作区根目录，方便用户查找与清理");
+                .append("view_image（查看图片：把 png/jpg 等图片文件重新注入为可看的图像，适用于重看已阅的历史图片）。");
+        if (ws != null) {
+            // 会话专属工作区：相对路径基准与沙箱首根换成本会话目录，全局主工作区降级为普通允许根
+            sb.append("本会话已指定专属工作区，相对路径相对于本会话工作区根目录 ").append(ws)
+                    .append("；绝对路径允许当且仅当位于会话工作区、主工作区或白名单目录");
+        } else {
+            sb.append("相对路径相对于主工作区根目录 ").append(primaryRoot())
+                    .append("；绝对路径允许当且仅当位于主工作区或白名单目录");
+        }
+        sb.append("。新生成的文件请统一保存到 files/ 目录下，按项目或功能建子目录归类")
+                .append("（如 files/市场调研/报告.md、files/代码/订单系统/），不要散落在工作区根目录，方便用户查找与清理")
+                .append("。技能安装：把技能文件夹（含 SKILL.md）放进工作区根目录的 .agents/skills 下，")
+                .append("即成为该会话的工作区技能、对会话全体成员生效（下一轮可用）；也可用 install_skill 工具安装到全局技能库或工作区");
         List<String> extras = extraRoots();
         if (extras.isEmpty()) {
             sb.append("。");
@@ -626,7 +680,7 @@ public class WorkspaceFileTools {
         }
         if (background) {
             sb.append("write_file（写入/覆盖文本文件）、edit_file（精确替换内容）与 execute（执行 shell 命令，")
-                    .append("Windows 下为 cmd，working_directory 相对主工作区根目录）是受控操作：");
+                    .append("Windows 下为 cmd，working_directory 相对会话工作区根目录）是受控操作：");
             if (fromWechat) {
                 sb.append("本次是微信通道发来的正常聊天消息（不是定时任务触发），用户正在微信里，")
                         .append("无法响应应用内的审批卡片，操作会按微信通道的设置自动放行或被直接拒绝，")
@@ -639,7 +693,7 @@ public class WorkspaceFileTools {
             sb.append("被拒绝的操作不会执行，请勿反复重试同一次调用。");
         } else {
             sb.append("write_file（写入/覆盖文本文件）、edit_file（精确替换内容）与 execute（执行 shell 命令，")
-                    .append("Windows 下为 cmd，working_directory 相对主工作区根目录）是受控操作：")
+                    .append("Windows 下为 cmd，working_directory 相对会话工作区根目录）是受控操作：")
                     .append("调用时会向用户展示操作详情并等待批准（允许一次 / 本会话此类操作允许 / 拒绝），")
                     .append("被拒绝或超时未响应的操作不会执行，请勿反复重试同一次调用。");
         }
@@ -648,6 +702,48 @@ public class WorkspaceFileTools {
                 .append("文件操作没有记忆或缓存：即使之前写过同一文件，每一次都必须当轮重新调用工具，")
                 .append("并在收到工具返回的「已写入」回执后才能告知用户成功；未调用工具就宣称已写入是严重错误。");
         return sb.toString();
+    }
+
+    /** 工作区协作指令文件名：厂商中立约定（与 ~/.agents/skills 同源的 .agents 家族），不绑定任何厂商 */
+    public static final String INSTRUCTION_FILE = "AGENTS.md";
+    /** 指令注入上限（字符）：防个别超大说明文件把系统提示撑爆，超长截断保头部 */
+    private static final int INSTRUCTION_MAX_CHARS = 20000;
+
+    /**
+     * 工作区级协作指令（AGENTS.md）：会话工作区根目录优先，未设置会话工作区时读全局主工作区根目录的。
+     * 每回合现读不缓存，改动即时生效；超长截断保头部（原始长度记运行日志）；文件不存在/读取失败返回空串不阻断回合。
+     */
+    public String instructionNote(String conversationId) {
+        Path root = conversationWorkspace(conversationId);
+        if (root == null) {
+            root = allowedRoots.get(0);
+        }
+        Path file = root.resolve(INSTRUCTION_FILE);
+        if (!Files.isRegularFile(file)) {
+            return "";
+        }
+        String raw;
+        try {
+            raw = Files.readString(file, StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            log.warn("工作区指令文件读取失败，本回合不注入：file={}", file, e);
+            return "";
+        }
+        String text = raw.strip();
+        if (text.isEmpty()) {
+            return "";
+        }
+        String tail = "";
+        int original = text.length();
+        if (original > INSTRUCTION_MAX_CHARS) {
+            text = text.substring(0, INSTRUCTION_MAX_CHARS);
+            tail = "（指令文件过长已截断：原始 " + original + " 字符，保留前 " + INSTRUCTION_MAX_CHARS
+                    + " 字符，只依据保留内容工作）";
+            log.info("工作区指令文件超长已截断：file={}, originalChars={}, keptChars={}",
+                    file, original, INSTRUCTION_MAX_CHARS);
+        }
+        return "以下是本会话工作区根目录下 " + INSTRUCTION_FILE + "（" + file + "）中的项目协作指令，请在工作中遵循；"
+                + "与用户最新明确要求冲突时，以用户要求为准：\n" + text + (tail.isEmpty() ? "" : "\n" + tail);
     }
 
     /** 会话作用域的框架文件工具：沙箱 = 主工作区 + 白名单 + 本会话授权，write/edit 需审批 */
@@ -660,10 +756,11 @@ public class WorkspaceFileTools {
         return routingTools(() -> allowedRootsFor(conversationId.get()), sink, conversationId);
     }
 
-    /** 注册 shell 命令工具（execute）：working_directory 相对主工作区解析，默认 30 秒超时，需审批 */
+    /** 注册 shell 命令工具（execute）：working_directory 相对会话生效主根解析（会话工作区优先），默认 300 秒超时，需审批。
+     *  LocalFilesystemWithShell 构造时固定 shellCwd，而会话工作区随编排目标动态切换——执行时按当前会话现建（轻对象） */
     public void registerShellTool(Toolkit toolkit, Supplier<String> conversationId, OpRequestSink sink) {
         toolkit.registerTool(new GatedShellTool(
-                new ShellExecuteTool(new LocalFilesystemWithShell(allowedRoots.get(0))),
+                cid -> new ShellExecuteTool(new LocalFilesystemWithShell(Paths.get(primaryRootFor(cid)))),
                 conversationId, sink, appLog, this::stashShellOutput));
     }
 

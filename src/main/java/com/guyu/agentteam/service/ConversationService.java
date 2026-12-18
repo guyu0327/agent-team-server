@@ -13,11 +13,13 @@ import com.guyu.agentteam.entity.ConversationFileGrant;
 import com.guyu.agentteam.entity.ConversationMember;
 import com.guyu.agentteam.entity.ConversationMemberId;
 import com.guyu.agentteam.entity.Message;
+import com.guyu.agentteam.entity.ModelPreset;
 import com.guyu.agentteam.repository.AgentRepository;
 import com.guyu.agentteam.repository.ConversationFileGrantRepository;
 import com.guyu.agentteam.repository.ConversationMemberRepository;
 import com.guyu.agentteam.repository.ConversationRepository;
 import com.guyu.agentteam.repository.MessageRepository;
+import com.guyu.agentteam.repository.ModelPresetRepository;
 import com.guyu.agentteam.repository.OperationGrantRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -44,33 +46,42 @@ public class ConversationService {
     public static final String CATEGORY_CHAT = "chat";
     public static final String CATEGORY_TASK = "task";
 
+    /** 会话级推理强度档位白名单（与预设推理强度同一取值集，后端按协议换算思考参数） */
+    private static final List<String> SUPPORTED_EFFORTS = List.of("low", "medium", "high", "xhigh", "max");
+
     private final ConversationRepository conversations;
     private final ConversationMemberRepository members;
     private final MessageRepository messages;
     private final AgentRepository agents;
+    private final ModelPresetRepository presets;
     private final ConversationFileGrantRepository fileGrants;
     private final OperationGrantRepository operationGrants;
     private final ScheduledTaskService scheduledTasks;
     private final BuiltinAgentService builtinAgents;
     private final ConversationTitleService titleService;
     private final BackgroundTaskManager bgTasks;
+    private final com.guyu.agentteam.service.tool.WorkspaceFileTools workspaceTools;
 
     public ConversationService(ConversationRepository conversations, ConversationMemberRepository members,
                                MessageRepository messages, AgentRepository agents,
+                               ModelPresetRepository presets,
                                ConversationFileGrantRepository fileGrants,
                                OperationGrantRepository operationGrants,
                                ScheduledTaskService scheduledTasks, BuiltinAgentService builtinAgents,
-                               ConversationTitleService titleService, BackgroundTaskManager bgTasks) {
+                               ConversationTitleService titleService, BackgroundTaskManager bgTasks,
+                               com.guyu.agentteam.service.tool.WorkspaceFileTools workspaceTools) {
         this.conversations = conversations;
         this.members = members;
         this.messages = messages;
         this.agents = agents;
+        this.presets = presets;
         this.fileGrants = fileGrants;
         this.operationGrants = operationGrants;
         this.scheduledTasks = scheduledTasks;
         this.builtinAgents = builtinAgents;
         this.titleService = titleService;
         this.bgTasks = bgTasks;
+        this.workspaceTools = workspaceTools;
     }
 
     /** 分叉名称的基名：剥掉尾部旧「（分叉…）」后缀；整名就是旧后缀的（早期空名分叉）视为无基名 */
@@ -211,8 +222,16 @@ public class ConversationService {
         }
         List<String> ids = req.memberIds().stream().distinct().toList();
         long now = System.currentTimeMillis();
-        Conversation c = newConversation(userId, "group", CATEGORY_CHAT,
-                req.name() == null ? "" : req.name().trim());
+        // 会话工作区：建群即指定（可选）。目录校验/创建走沙箱同一守卫（禁安装目录）；
+        // 群名未填时以目录名为群名——「工作区即项目」，用户显式填写的名字优先
+        String ws = req.workspace() == null || req.workspace().isBlank()
+                ? null : workspaceTools.normalizeConversationWorkspace(req.workspace());
+        String groupName = req.name() == null ? "" : req.name().trim();
+        if (groupName.isEmpty() && ws != null) {
+            groupName = java.nio.file.Paths.get(ws).getFileName().toString();
+        }
+        Conversation c = newConversation(userId, "group", CATEGORY_CHAT, groupName);
+        c.setWorkspace(ws);
         c.setChatMode(validateMode(req.chatMode()));
         // 编排者是会话角色：必须在群成员中；不传即未设置（被动模式下全员依次回复，运行时随时可换）
         String hostId = req.hostAgentId() == null || req.hostAgentId().isBlank() ? null : req.hostAgentId().trim();
@@ -242,6 +261,29 @@ public class ConversationService {
         conversations.save(c);
     }
 
+    /**
+     * 设置/更换/清除群聊工作区：workspace 传 null/空白清除（回到全局主工作区），传路径设置。
+     * 仅群聊支持（字段通用，单聊/通道会话没有工作区入口，不开放）。
+     * 群名联动：群名未被手动改过（titleCustom=false）时自动替换为目录名——工作区即项目身份；
+     * 用户手动改过名的（titleCustom=true）尊重用户命名不再跟随。清除时群名保持现状不回滚。
+     */
+    @Transactional
+    public ConversationDto setWorkspace(String id, String workspace) {
+        Conversation c = getEntity(id);
+        if (!"group".equals(c.getType())) {
+            throw ApiException.badRequest("仅群聊支持设置会话工作区");
+        }
+        String ws = workspace == null || workspace.isBlank()
+                ? null : workspaceTools.normalizeConversationWorkspace(workspace);
+        c.setWorkspace(ws);
+        if (ws != null && !Boolean.TRUE.equals(c.getTitleCustom())) {
+            c.setName(java.nio.file.Paths.get(ws).getFileName().toString());
+        }
+        c.setUpdatedAt(System.currentTimeMillis());
+        conversations.save(c);
+        return toDto(c);
+    }
+
     @Transactional
     public void rename(String id, String name) {
         Conversation c = getEntity(id);
@@ -267,6 +309,45 @@ public class ConversationService {
             throw ApiException.badRequest("仅群聊支持设置聊天模式");
         }
         c.setChatMode(validateMode(mode));
+        c.setUpdatedAt(System.currentTimeMillis());
+        conversations.save(c);
+    }
+
+    /**
+     * 会话级模型/推理强度切换（单聊消息页）。modelName 须在主智能体预设的模型列表内，空串清掉回落预设默认、null 不变；
+     * reasoningEffort 只认 low/medium/high，空串清掉跟随预设、null 不变。两字段一次只改一个（前端另一个传 null）。
+     * 任务类会话（定时任务线程/项目群）不允许切换——那里没有切换入口，写了也是用户看不见的隐形状态
+     */
+    @Transactional
+    public void setModel(String id, String modelName, String reasoningEffort) {
+        Conversation c = getEntity(id);
+        if (!"single".equals(c.getType())) {
+            throw ApiException.badRequest("仅单聊支持切换模型");
+        }
+        if (CATEGORY_TASK.equals(c.getCategory())) {
+            throw ApiException.badRequest("任务会话不支持切换模型");
+        }
+        if (modelName != null) {
+            String picked = modelName.trim();
+            if (!picked.isEmpty()) {
+                List<String> memberIds = memberIds(id);
+                Agent agent = memberIds.isEmpty() ? null : agents.findById(memberIds.get(0)).orElse(null);
+                ModelPreset preset = agent == null || agent.getPresetId() == null || agent.getPresetId().isBlank()
+                        ? null
+                        : presets.findById(agent.getPresetId()).orElse(null);
+                if (preset == null || !preset.modelList().contains(picked)) {
+                    throw ApiException.badRequest("该模型不在智能体预设的模型列表中");
+                }
+            }
+            c.setModelName(picked.isEmpty() ? null : picked);
+        }
+        if (reasoningEffort != null) {
+            String effort = reasoningEffort.trim();
+            if (!effort.isEmpty() && !SUPPORTED_EFFORTS.contains(effort)) {
+                throw ApiException.badRequest("不支持的推理强度：" + effort + "，可选 low/medium/high/xhigh/max");
+            }
+            c.setReasoningEffort(effort.isEmpty() ? null : effort);
+        }
         c.setUpdatedAt(System.currentTimeMillis());
         conversations.save(c);
     }
@@ -329,6 +410,10 @@ public class ConversationService {
                 forkBaseName(src.getName()) + "（分叉" + childLabel + "）");
         c.setChatMode(src.getChatMode() == null ? "passive" : src.getChatMode());
         c.setHostAgentId(src.getHostAgentId());
+        c.setModelName(src.getModelName());
+        c.setReasoningEffort(src.getReasoningEffort());
+        // 分叉继承工作区：分叉是同一项目历史的副本，文件读写应落在同一目录
+        c.setWorkspace(src.getWorkspace());
         c.setPlanConfirm(src.getPlanConfirm());
         c.setReviewEnabled(src.getReviewEnabled());
         c.setForkedFrom(src.getId());
@@ -417,6 +502,17 @@ public class ConversationService {
     public ConversationDto markRead(String id) {
         Conversation c = getEntity(id);
         c.setLastReadAt(System.currentTimeMillis());
+        conversations.save(c);
+        return toDto(c);
+    }
+
+    /** 标记未读：lastReadAt 回拨到最后一条非用户消息（AI/外部通道）之前 1ms，派生未读数即 ≥1
+     * （同毫秒连发的消息一并计入）；会话还没有 AI/外部消息时无可回拨，原样返回 */
+    @Transactional
+    public ConversationDto markUnread(String id) {
+        Conversation c = getEntity(id);
+        messages.findTopByConversationIdAndSenderTypeNotOrderByCreatedAtDescIdDesc(id, "user")
+                .ifPresent(m -> c.setLastReadAt(m.getCreatedAt() - 1));
         conversations.save(c);
         return toDto(c);
     }
@@ -622,7 +718,8 @@ public class ConversationService {
                 c.getLastMessage() == null ? "" : c.getLastMessage(),
                 c.getLastMessageAt(), unread, c.getArchivedAt(), c.getChannel(), c.getWechatPeer(), c.getQqPeer(),
                 c.getQqKind(), c.getPlanConfirm() == null || c.getPlanConfirm(), c.getForkedFrom(),
-                c.getForkLabel(), forkSourceName);
+                c.getForkLabel(), forkSourceName, c.getModelName(), c.getReasoningEffort(),
+                c.getWorkspace() == null || c.getWorkspace().isBlank() ? null : c.getWorkspace());
     }
 
     private Conversation baseConversation(String userId, long now, String type, String category, String name) {

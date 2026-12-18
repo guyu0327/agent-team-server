@@ -213,6 +213,7 @@ public class OrchestrationService {
 
         // 单聊横幅显示「执行任务」：编排者还没真正协调谁；建群（create_team）后才切「协调团队」。
         // 任务协作群（collab 轮的 group 会话）从一开始就是团队协作
+        long runStartMs = System.currentTimeMillis();
         sendCoordination(emitter, "coordination_start", orchestrator, conv.getId(), handle.mode);
         // 最多三轮（首次 + 两次纠正）：任务触发轮若没有真实执行证据（纯文本收场、只调用了被拒绝/只读的工具、
         // 或协作任务没委派成员自己包揽），追加纠正指令自动重试；重试预算耗尽仍在群里明确报错，不留无声结束。
@@ -251,15 +252,22 @@ public class OrchestrationService {
             appLogs.record(AppLog.TYPE_TASK, conv.getId(), orchestrator.getId(),
                     "定时任务「" + taskTag.taskName() + "」重试后仍未实际执行，编排者「" + orchestrator.getName()
                             + "」已中止本轮");
+            handle.roundFailed.set(true);
         }
         // 协作完整走完才把发起会话的图片标记为已阅（被终止过的不标）
         if (!handle.stopRequested.get()) {
             compression.markImagesConsumed(conv);
         }
-        sendCoordination(emitter, "coordination_end", orchestrator, conv.getId(), handle.mode);
+        // 结束日志带耗时与收尾方式（用户中止 > 总时长超限 > 失败 > 正常完成，与 runAgentRound 内部
+        // notifyCancelled 的判定顺序一致）：此前只有裸的「单聊任务结束」，看不出跑了多久、怎么收场
+        long runCostMs = System.currentTimeMillis() - runStartMs;
+        String outcome = handle.stopRequested.get() ? "stopped"
+                : handle.watchdogFired.get() ? "watchdog"
+                : handle.roundFailed.get() ? "error" : "completed";
+        sendCoordination(emitter, "coordination_end", orchestrator, conv.getId(), handle.mode, runCostMs, outcome);
         String groupId = createdGroupId.get();
         if (groupId != null) {
-            sendCoordinationForGroup(emitter, "coordination_end", orchestrator, groupId);
+            sendCoordinationForGroup(emitter, "coordination_end", orchestrator, groupId, runCostMs, outcome);
         }
         // 两参 remove：仅当键仍映射到本句柄才删——不误删后续轮次注册的新句柄
         handle.keys.forEach(k -> runs.remove(k, handle));
@@ -276,14 +284,17 @@ public class OrchestrationService {
         ConversationStreamSupport.TaskTag taskTag = handle.taskTag;
         ConversationStreamSupport.SegState seg = new ConversationStreamSupport.SegState();
         AtomicBoolean finished = new AtomicBoolean(false);
+        // 结束日志的「失败」标注只看最后一轮：纠正重试前先清上一轮的失败标记
+        handle.roundFailed.set(false);
         // 真实执行证据：委派/建群/被批准的写改或命令/生图。被拒绝的操作与只读工具（list_team）不算，
         // 否则「调了工具但全被拒/只是看看」的零产出轮次会逃过触发轮的纠正重试
         AtomicBoolean executed = new AtomicBoolean(false);
         // 是否委派过成员：协作任务（collab）必须委派，编排者自己写完交差（自问自答）不算实际执行
         AtomicBoolean delegated = new AtomicBoolean(false);
-        // 工具运行态：空闲看门狗据此豁免工具执行期的合法静默（30 分钟长命令/审批卡等待都算「在跑」——
-        // ask_user/审批/计划确认本身就是未结束的工具调用）
-        AtomicBoolean toolRunning = new AtomicBoolean(false);
+        // 工具运行观测：空闲看门狗据此豁免工具执行期的合法静默（审批卡等待都算「在跑」——
+        // ask_user/审批/计划确认本身就是未结束的工具调用）；普通工具停滞超过上限不再豁免，
+        // 同时把每次工具调用的开始/入参/耗时落运行日志
+        ConversationStreamSupport.ToolWatch toolWatch = new ConversationStreamSupport.ToolWatch(conv.getId());
         // 回合总时长看门狗：从本轮进入起算整体上限——blockLast 只在订阅后计时，工具注册/智能体构建
         // （计时区外）或流内静默挂死（模型/网关不响应且框架超时不覆盖）时它兜底强制掐断
         long roundStart = System.currentTimeMillis();
@@ -343,7 +354,7 @@ public class OrchestrationService {
         if (!background) {
             computerTools.register(toolkit, () -> target.get().getId(), sink);
         }
-        skillTools.register(toolkit, orchestrator, sink);
+        skillTools.register(toolkit, orchestrator, sink, () -> target.get().getId());
         // MCP 服务器工具：调用按服务器弹审批卡；微信轮无人看卡，同浏览器策略直接不挂
         if (!fromWechat) {
             java.util.Set<String> usedNames = new java.util.HashSet<>();
@@ -371,26 +382,30 @@ public class OrchestrationService {
         // 不至于指示条亮了而后端触发线永不到线；锚点落地后 max 本就覆盖工具，这里补的是无锚点窗口
         long totalTokens = ConversationStreamSupport.estimateTokens(sysPrompt)
                 + ConversationStreamSupport.toolDefsTokens(toolkit)
-                + ConversationStreamSupport.contextTokens(null, support.singleChatInputUnscoped(conv.getId()));
+                + ConversationStreamSupport.contextTokens(null,
+                        support.visionFilteredInput(conv, orchestrator, support.singleChatInputUnscoped(conv.getId())));
         // 实测锚点参与触发判定：估算只少不多，上一轮 provider 数出的注入量更准，取 max 后触发线与指示条同源
         Long prevAnchor = conv.getLastContextTokens();
         if (prevAnchor != null && prevAnchor > totalTokens) {
             totalTokens = prevAnchor;
         }
         support.compactExplicit(emitter, conv, orchestrator, totalTokens);
-        List<Msg> roundInput = support.singleChatInput(conv.getId());
+        // 视觉门控：编排者模型不支持图片输入时剥掉图片视觉块（附件注记保留，指示条与正式注入同口径）
+        List<Msg> roundInput = support.visionFilteredInput(conv, orchestrator, support.singleChatInput(conv.getId()));
         // 分项估算回合内只算一次：回合开始的指示条推送与此后每次模型调用结束的实测刷新共用同一组数字
         long[] estParts = support.tokenParts(conv.getId(), sysPrompt, roundInput);
         long toolDefsTokens = ConversationStreamSupport.toolDefsTokens(toolkit);
         AtomicLong ctxAnchor = new AtomicLong(prevAnchor != null ? prevAnchor : 0);
-        support.sendContextSize(emitter, conv, estParts, toolDefsTokens, null);
+        support.sendContextSize(emitter, conv, orchestrator, estParts, toolDefsTokens, null);
 
         ReActAgent.Builder builder = ReActAgent.builder()
                 .name(orchestrator.getName())
                 .sysPrompt(sysPrompt)
-                .model(modelFactory.create(orchestrator, preset))
+                // 会话级点选与出线同源（与 replyOne 路径一致）：消息页切换的模型/档位在编排路径同样生效，
+                // 否则单聊主回复（永远走编排）点选后毫无效果，视觉门控/压缩预算的解析口径也会错位
+                .model(modelFactory.create(orchestrator, preset, false, conv.getModelName(), conv.getReasoningEffort()))
                 .toolkit(toolkit);
-        skillSupport.applySkills(builder, orchestrator);
+        skillSupport.applySkillsFor(conv.getId(), builder, orchestrator);
         ReActAgent agent = builder
                 .maxIters(MAX_ITERS)
                 .modelExecutionConfig(ConversationStreamSupport.modelCallExecutionConfig())
@@ -422,16 +437,18 @@ public class OrchestrationService {
                             support.send(emitter, "thinking_delta", ConversationStreamSupport.thinkingPayload(
                                     orchestrator.getId(), target.get().getId(), seg, ((ThinkingBlockDeltaEvent) e).getDelta()));
                         } else if (e.getType() == AgentEventType.TOOL_CALL_START) {
-                            toolRunning.set(true);
+                            ToolCallStartEvent startEv = (ToolCallStartEvent) e;
+                            toolWatch.start(startEv.getToolCallId(), startEv.getToolCallName());
                             // 工具调用会把一次发言切成多段：先收口当前文本段
                             support.closeSegment(emitter, target.get(), orchestrator, seg);
-                            String tool = ((ToolCallStartEvent) e).getToolCallName();
+                            String tool = startEv.getToolCallName();
                             if (!ConversationStreamSupport.selfReportedTool(tool)) {
                                 support.toolActivity(emitter, target.get(), orchestrator, seg, tool, true, null, null, null);
                             }
                         } else if (e.getType() == AgentEventType.TOOL_RESULT_END) {
-                            toolRunning.set(false);
                             ToolResultEndEvent endEv = (ToolResultEndEvent) e;
+                            toolWatch.end(endEv.getToolCallId(), endEv.getState(),
+                                        ConversationStreamSupport.peekToolError(endEv.getToolCallId(), seg.toolErrorTexts));
                             String tool = endEv.getToolCallName();
                             if (!ConversationStreamSupport.selfReportedTool(tool)) {
                                 support.toolActivity(emitter, target.get(), orchestrator, seg, tool, false, endEv.getState(),
@@ -443,6 +460,7 @@ public class OrchestrationService {
                             }
                         } else if (e.getType() == AgentEventType.TOOL_CALL_DELTA
                                 || e.getType() == AgentEventType.TOOL_CALL_END) {
+                            toolWatch.onArgsEvent(e);
                             ConversationStreamSupport.accumulateToolArgs(e, seg.toolArgBuf, seg.toolArgs);
                         } else if ("MODEL_CALL_END".equals(e.getType().name())) {
                             // 实测锚点（同 ChatStreamService）：provider 数出的真实注入量覆盖会话锚点并实时刷新指示条。
@@ -463,14 +481,14 @@ public class OrchestrationService {
                                 if (conv.getId().equals(target.get().getId())) {
                                     support.recordContextAnchor(conv, measured);
                                 }
-                                support.sendContextSize(emitter, conv, estParts, toolDefsTokens, measured);
+                                support.sendContextSize(emitter, conv, orchestrator, estParts, toolDefsTokens, measured);
                             }
                         }
                     })
-                    // 空闲看门狗：事件间隔（且无工具在跑）超过空闲上限即收尾，挂死不再白等整体上限；
+                    // 空闲看门狗：事件间隔（且无普通工具停滞超限）超过空闲上限即收尾，挂死不再白等整体上限；
                     // 整体上限从本轮进入起算（含注册/构建），剩余不足按 1 秒兜底
                     .as(flux -> ConversationStreamSupport.idleGuard(
-                            flux, limitsService.load().idleMinutes(), toolRunning::get))
+                            flux, limitsService.load().idleMinutes(), toolWatch))
                     .blockLast(Duration.ofMillis(Math.max(1000,
                             roundStart + Duration.ofMinutes(overallMinutes).toMillis()
                                     - System.currentTimeMillis())));
@@ -511,13 +529,15 @@ public class OrchestrationService {
             } else if (handle.stopRequested.get()) {
                 notifyCancelled(emitter, conv, orchestrator, finished, handle.taskTag, false);
             } else {
-                String err = idleTimeout ? "回合空闲超时，已中止"
+                String err = idleTimeout ? (e.getMessage() != null ? e.getMessage() : "回合空闲超时，已中止")
                         : timeout ? "编排超时，已中止"
                         : (e.getMessage() == null ? e.toString() : e.getMessage());
-                // 消息给用户简短提示，日志补全异常链（两类超时另记对应上限，便于核对配置）
+                handle.roundFailed.set(true);
+                // 消息给用户简短提示，日志补全异常链（两类超时另记对应上限，便于核对配置；
+                // 空闲超时文案由看门狗给出：常规是「回合空闲」、工具停滞则点名工具）
                 support.persistError(conv, orchestrator, "「" + orchestrator.getName() + "」编排失败：" + err,
-                        idleTimeout ? "空闲上限 " + limitsService.load().idleMinutes()
-                                + " 分钟（无事件且无工具在跑）；" + ConversationStreamSupport.errorDetail(e)
+                        idleTimeout ? err + "（空闲上限 " + limitsService.load().idleMinutes() + " 分钟）；"
+                                + ConversationStreamSupport.errorDetail(e)
                         : timeout ? "协作整体上限 " + overallMinutes + " 分钟；"
                                 + ConversationStreamSupport.errorDetail(e)
                                 : ConversationStreamSupport.errorDetail(e),
@@ -566,6 +586,8 @@ public class OrchestrationService {
         final AtomicBoolean stopRequested = new AtomicBoolean(false);
         /** 看门狗已强制掐断（与用户终止区分标签，提示「总时长超限」而非「手动终止」） */
         final AtomicBoolean watchdogFired = new AtomicBoolean(false);
+        /** 最后一轮尝试是否以异常失败（coordination_end 日志据此标「失败」；每轮尝试开始时清零） */
+        final AtomicBoolean roundFailed = new AtomicBoolean(false);
         /** 定时任务回合标注：任务触发的协作把本轮消息全部打上来源任务 */
         ConversationStreamSupport.TaskTag taskTag;
         /** 发起本次协作的编排者名字（多编排者场景下日志区分用） */
@@ -624,12 +646,27 @@ public class OrchestrationService {
      * （编排者自己干活），team=团队协作（已建群/在群里协调）——前端据此显示不同横幅文案
      */
     private void sendCoordination(SseEmitter emitter, String event, Agent agent, String conversationId, String mode) {
+        sendCoordination(emitter, event, agent, conversationId, mode, null, null);
+    }
+
+    /** 协调状态事件：客户端断开后静默忽略。coordination_start 携带 mode：task=单聊执行任务
+     * （编排者自己干活），team=团队协作（已建群/在群里协调）——前端据此显示不同横幅文案。
+     * 结束事件额外带 durationMs/outcome（completed/stopped/watchdog/error），运行日志据此补耗时与收尾方式 */
+    private void sendCoordination(SseEmitter emitter, String event, Agent agent, String conversationId, String mode,
+                                  Long durationMs, String outcome) {
         try {
             Map<String, Object> data = new HashMap<>();
             data.put("agentId", agent.getId());
+            data.put("agentName", agent.getName());
             data.put("conversationId", conversationId);
             if (mode != null) {
                 data.put("mode", mode);
+            }
+            if (durationMs != null) {
+                data.put("durationMs", durationMs);
+            }
+            if (outcome != null) {
+                data.put("outcome", outcome);
             }
             support.send(emitter, event, data);
         } catch (UncheckedIOException ignored) {
@@ -639,11 +676,23 @@ public class OrchestrationService {
 
     /** 协调状态事件发往协作中新建的项目群：另按群登记快照并扇出给群观察者，群里的协调条切换/重进后可恢复 */
     private void sendCoordinationForGroup(SseEmitter emitter, String event, Agent agent, String conversationId) {
+        sendCoordinationForGroup(emitter, event, agent, conversationId, null, null);
+    }
+
+    private void sendCoordinationForGroup(SseEmitter emitter, String event, Agent agent, String conversationId,
+                                          Long durationMs, String outcome) {
         try {
             Map<String, Object> data = new HashMap<>();
             data.put("agentId", agent.getId());
+            data.put("agentName", agent.getName());
             data.put("conversationId", conversationId);
             data.put("mode", "team");
+            if (durationMs != null) {
+                data.put("durationMs", durationMs);
+            }
+            if (outcome != null) {
+                data.put("outcome", outcome);
+            }
             support.sendCrossConversation(emitter, event, conversationId, data);
         } catch (UncheckedIOException ignored) {
             // 客户端已断开
@@ -711,6 +760,11 @@ public class OrchestrationService {
             sb.append("当前所有成员均不具备图像生成能力，涉及绘图的任务请自行完成或向用户说明。\n");
         }
         sb.append(fileTools.promptNote(conversationId, background, fromWechat));
+        // 工作区协作指令（AGENTS.md）：随编排目标会话动态切换，建群/切目标后即时生效
+        String wsInstruction = fileTools.instructionNote(conversationId);
+        if (!Str.isBlank(wsInstruction)) {
+            sb.append("\n\n").append(wsInstruction);
+        }
         // 微信轮浏览器工具不注册（见 runAgentRound），使用说明一并省略
         if (!fromWechat) {
             sb.append("\n\n").append(browserTools.promptNote(background, autoBrowser));
@@ -894,7 +948,7 @@ public class OrchestrationService {
                 memberIds.add(orchestrator.getId());
             }
             ConversationDto dto = conversationService.createGroup(
-                    originConv.getUserId(), new GroupChatRequest(name.trim(), memberIds, null, orchestrator.getId()));
+                    originConv.getUserId(), new GroupChatRequest(name.trim(), memberIds, null, orchestrator.getId(), null));
             createdGroupId.set(dto.id());
             executed.set(true);
             // 项目群沿用发起会话的文件授权：群里可见、直接 @ 成员时也能访问同一批目录
@@ -1067,7 +1121,10 @@ public class OrchestrationService {
             }
             Map<String, Map<String, Object>> memberArgs = new java.util.concurrent.ConcurrentHashMap<>();
             Map<String, StringBuilder> memberArgBuf = new java.util.concurrent.ConcurrentHashMap<>();
-            skillTools.register(memberToolkit, targetAgent, memberSink);
+            // 委派成员轮的工具日志：与编排者回合同一套观测（只落日志，停滞上限由
+            // memberMinutes 的 blockLast 兜底，不接看门狗）
+            ConversationStreamSupport.ToolWatch memberWatch = new ConversationStreamSupport.ToolWatch(conv.getId());
+            skillTools.register(memberToolkit, targetAgent, memberSink, conv::getId);
             // MCP 服务器工具：调用按服务器弹审批卡；微信轮无人看卡，同浏览器策略直接不挂
             if (!memberFromWechat) {
                 java.util.Set<String> usedNames = new java.util.HashSet<>();
@@ -1088,6 +1145,10 @@ public class OrchestrationService {
                         orchestrator::getName);
             }
             String memberNote = fileTools.promptNote(conv.getId(), memberBackground, memberFromWechat);
+            String memberWsInstruction = fileTools.instructionNote(conv.getId());
+            if (!Str.isBlank(memberWsInstruction)) {
+                memberNote += "\n\n" + memberWsInstruction;
+            }
             // 微信轮浏览器工具未挂，使用说明一并省略
             if (!memberFromWechat) {
                 memberNote += "\n\n" + browserTools.promptNote(memberBackground, tag != null && tag.autoBrowser());
@@ -1120,7 +1181,7 @@ public class OrchestrationService {
                     .sysPrompt(memberSysPrompt)
                     .model(modelFactory.create(targetAgent, p.get()))
                     .toolkit(memberToolkit);
-            skillSupport.applySkills(memberBuilder, targetAgent);
+            skillSupport.applySkillsFor(conv.getId(), memberBuilder, targetAgent);
             ReActAgent memberAgent = memberBuilder
                     .maxIters(MAX_ITERS)
                     .modelExecutionConfig(ConversationStreamSupport.modelCallExecutionConfig())
@@ -1132,7 +1193,7 @@ public class OrchestrationService {
             // 委派成员的输入是单条任务指令：注入量同样在回合开始时推送（锚点取会话级持久化值——
             // 指示条口径是会话上下文充满度，不被旁路调用的少量注入拉低；成员实测不回写锚点）
             UserMessage taskInput = new UserMessage(task);
-            support.sendContextSize(emitter, conv,
+            support.sendContextSize(emitter, conv, orchestrator,
                     support.tokenParts(conv.getId(), memberSysPrompt, List.of(taskInput)),
                     ConversationStreamSupport.toolDefsTokens(memberToolkit), null);
             try {
@@ -1155,12 +1216,16 @@ public class OrchestrationService {
                                         "messageId", placeholder.getId(),
                                         "delta", ((ThinkingBlockDeltaEvent) ev).getDelta()));
                             } else if (ev.getType() == AgentEventType.TOOL_CALL_START) {
-                                String tool = ((ToolCallStartEvent) ev).getToolCallName();
+                                ToolCallStartEvent startEv = (ToolCallStartEvent) ev;
+                                memberWatch.start(startEv.getToolCallId(), startEv.getToolCallName());
+                                String tool = startEv.getToolCallName();
                                 if (!ConversationStreamSupport.selfReportedTool(tool)) {
                                     support.toolActivity(emitter, conv.getId(), targetAgent, memberTools, tool, true, null, null, null);
                                 }
                             } else if (ev.getType() == AgentEventType.TOOL_RESULT_END) {
                                 ToolResultEndEvent end = (ToolResultEndEvent) ev;
+                                memberWatch.end(end.getToolCallId(), end.getState(),
+                                        ConversationStreamSupport.peekToolError(end.getToolCallId(), memberErrTexts));
                                 String tool = end.getToolCallName();
                                 if (!ConversationStreamSupport.selfReportedTool(tool)) {
                                     support.toolActivity(emitter, conv.getId(), targetAgent, memberTools, tool, false, end.getState(),
@@ -1172,6 +1237,7 @@ public class OrchestrationService {
                                 }
                             } else if (ev.getType() == AgentEventType.TOOL_CALL_DELTA
                                     || ev.getType() == AgentEventType.TOOL_CALL_END) {
+                                memberWatch.onArgsEvent(ev);
                                 ConversationStreamSupport.accumulateToolArgs(ev, memberArgBuf, memberArgs);
                             } else if (ev.getType() == AgentEventType.AGENT_RESULT) {
                                 result.set(((AgentResultEvent) ev).getResult());

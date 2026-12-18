@@ -115,7 +115,7 @@ public class AskUserService {
             if (proxied != null && !proxied.isBlank()) {
                 appLogs.record(AppLog.TYPE_ASK_USER, conversationId, agent.getId(),
                         "「" + agent.getName() + "」提问「" + question + "」，编排者「"
-                                + (proxyName == null ? "编排者" : proxyName.get()) + "」代答：" + ellipsis(proxied, 200));
+                                + (proxyName == null ? "编排者" : proxyName.get()) + "」代答：" + proxied);
                 outcomes.add(AskOutcome.ofProxy(proxied));
                 continue;
             }
@@ -220,8 +220,7 @@ public class AskUserService {
             return a.getAnswer().trim();
         } catch (Exception e) {
             appLogs.record(AppLog.TYPE_ASK_USER, conversationId, orchestrator.getId(),
-                    prefix + "代答失败（"
-                            + ellipsis(e.getMessage() == null ? e.toString() : e.getMessage(), 200) + "），转问用户");
+                    prefix + "代答失败（" + ConversationStreamSupport.errorDetail(e) + "），转问用户");
             return null;
         }
     }
